@@ -14,7 +14,7 @@ function tryRequireLicenseChecker() {
 
 function readTextIfExists(filePath) {
   try {
-    return fs.readFileSync(filePath, "utf8");
+    return fs.readFileSync(filePath, "utf8").replace(/\r\n?/g, "\n");
   } catch {
     return null;
   }
@@ -202,6 +202,10 @@ async function main() {
     `${openSourceNotices}\n`,
     "utf8",
   );
+
+  const rendererNotices = path.join(root, "app", "renderer", "docs", "legal", "OPEN_SOURCE_NOTICES.txt");
+  fs.mkdirSync(path.dirname(rendererNotices), { recursive: true });
+  fs.writeFileSync(rendererNotices, `${openSourceNotices}\n`, "utf8");
 
   console.log(`Wrote ${outPath}`);
 }

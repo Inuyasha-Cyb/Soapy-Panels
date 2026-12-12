@@ -1,8 +1,8 @@
 node_modules/
-test/
 dist/
 out/
 output/
+Soapy Panels/logs/
 tmp/
 unpacked-icon-check/
 .vscode/

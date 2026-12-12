@@ -48,6 +48,14 @@ function createTimestampedExportName(extension, timestamp = Date.now()) {
   );
 }
 
+function normalizeDialogLabel(value, fallback) {
+  if (value == null) return fallback;
+  if (typeof value !== "string" || !value.trim() || value.length > 200 || /[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error("Invalid export dialog label.");
+  }
+  return value.trim();
+}
+
 function normalizeExportSaveOptions(options) {
   const source = options && typeof options === "object" ? options : {};
   const mime = typeof source.mime === "string" ? source.mime.trim().toLowerCase() : "";
@@ -79,6 +87,8 @@ function normalizeExportSaveOptions(options) {
       : "Export";
 
   return {
+    title: normalizeDialogLabel(source.title, "Export"),
+    buttonLabel: normalizeDialogLabel(source.buttonLabel, undefined),
     suggestedName,
     mime,
     extensions: finalExtensions,

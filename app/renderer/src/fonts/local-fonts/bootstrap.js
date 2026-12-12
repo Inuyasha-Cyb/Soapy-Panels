@@ -264,9 +264,13 @@
       const safeFamily = family.replace(/"/g, '\\"');
       const descriptor = style + ' ' + weight + ' 16px "' + safeFamily + '"';
       try {
-        document.fonts.load(descriptor);
-      } catch {
-        /* ignore */
+        // Preloading is optional. A rejected font fetch must not become an
+        // unhandled renderer error; keep diagnostics and allow font fallback.
+        Promise.resolve(document.fonts.load(descriptor)).catch(function (error) {
+          console.warn('Unable to preload font', descriptor, error);
+        });
+      } catch (error) {
+        console.warn('Unable to preload font', descriptor, error);
       }
     });
   }
@@ -403,12 +407,22 @@
       updateFontPickerToggle(select);
       const elements = getFontPickerElements();
       if (!elements || !elements.panel || elements.panel.hidden) return;
+      const search = currentPanel.querySelector('.font-picker-search input[type="text"]');
+      const wasSearching = search && document.activeElement === search;
+      const selection = wasSearching ? [search.selectionStart, search.selectionEnd] : null;
       buildFontPicker(select, {
         keepOpen: true,
         skipClose: true,
-        focusSearch: false,
+        focusSearch: wasSearching,
         preserveScroll: true,
       });
+      if (wasSearching) {
+        const replacement = currentPanel.querySelector('.font-picker-search input[type="text"]');
+        if (replacement) {
+          replacement.focus({ preventScroll: true });
+          replacement.setSelectionRange(selection[0], selection[1]);
+        }
+      }
     });
   }
 
@@ -1299,12 +1313,22 @@
       updateFontPickerToggle(select);
       const currentPanel = container.querySelector('.font-picker-panel');
       if (!currentPanel || currentPanel.hidden) return;
+      const search = currentPanel.querySelector('.font-picker-search input[type="text"]');
+      const wasSearching = search && document.activeElement === search;
+      const selection = wasSearching ? [search.selectionStart, search.selectionEnd] : null;
       buildFontPicker(select, {
         keepOpen: true,
         skipClose: true,
-        focusSearch: false,
+        focusSearch: wasSearching,
         preserveScroll: true,
       });
+      if (wasSearching) {
+        const replacement = currentPanel.querySelector('.font-picker-search input[type="text"]');
+        if (replacement) {
+          replacement.focus({ preventScroll: true });
+          replacement.setSelectionRange(selection[0], selection[1]);
+        }
+      }
     });
   }
 

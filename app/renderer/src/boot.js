@@ -219,7 +219,11 @@ window.SoapyPanels = window.SoapyPanels || {};
       // Background mipmaps (CPU-only downscaled levels for zoom/pan).
       var ENABLE_BG_MIPMAPS = IS_ELECTRON_RUNTIME || ENABLE_BROWSER_PERF;
       var BG_MIPMAP_MIN_PX = 256;
+      var arrowGeometry = window.SoapyPanels.bubbles.arrowGeometry;
+      var arrowCurveEditor = null;
       var BG_MIPMAP_MAX_LEVELS = 6;
+      var stickerPreviewPolicy = window.SoapyPanels.images.stickerPreview;
+      var stickerPreviewCache = stickerPreviewPolicy.createCache();
 
       // Drag-time background proxies (Electron) to reduce CPU load during interaction.
       var ENABLE_DRAG_BG_PROXY = IS_ELECTRON_RUNTIME;
@@ -268,6 +272,27 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       var canvas = $("#stage");
       var bgCanvas = $("#bgStage");
+      var colorSamplerUtils =
+        window.SoapyPanels && window.SoapyPanels.colorSamplerUtils
+          ? window.SoapyPanels.colorSamplerUtils
+          : null;
+      var activeCanvasColorSampler = null;
+      var activeColorEdit = null;
+      var suppressCanvasSamplerExitClick = false;
+      var canvasColorSamplingSurface = document.createElement("canvas");
+      var canvasColorSamplingContext = canvasColorSamplingSurface.getContext("2d", {
+        willReadFrequently: true,
+      });
+      var lastCanvasSamplingSize = { width: 0, height: 0 };
+      var canvasSamplingBackdrop = document.createElement("canvas");
+      canvasSamplingBackdrop.width = canvasSamplingBackdrop.height = 1;
+      var canvasSamplingBackdropContext = canvasSamplingBackdrop.getContext("2d", { willReadFrequently: true });
+      var canvasColorMagnifier = window.SoapyPanels.colorMagnifier.create({
+        read: readCanvasSample,
+        onError: function (error) { cancelCanvasColorSampling(true, null, error); },
+      });
+      var canvasColorSamplerId = 0;
+      var suppressCanvasSamplerClick = false;
 
       if (!canvas || !bgCanvas) return;
 
@@ -286,6 +311,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         bgCacheDamageRect = null,
         bgTileCacheValid = false,
         bgTileCacheScale = null,
+        canvasPaintCompositing = false,
 
         bgLayerCanvas = document.createElement("canvas"),
 
@@ -661,6 +687,96 @@ window.SoapyPanels = window.SoapyPanels || {};
       var ANIMATED_EFFECT_PREVIEW_MAX_DIMENSION = isLowMem ? 720 : isMidMem ? 960 : 1280;
       var ANIMATED_EFFECT_GIF_CACHE_MAX_FRAMES = isLowMem ? 4 : isMidMem ? 8 : 12;
       var ANIMATED_EFFECT_GIF_CACHE_MAX_PIXELS = isLowMem ? 5000000 : 12000000;
+      var previewPolicy = window.SoapyPanels.images.previewScheduler;
+      var animatedPreviewScheduler = previewPolicy.createScheduler();
+      animatedPreviewScheduler.setPaused(document.hidden || continuousMediaVisible === false);
+      var animatedPreviewProcessor = colorEffectsRuntime.createProcessor();
+      var previewMetrics = previewPolicy.createMetrics();
+      window.SoapyPanels.debug = window.SoapyPanels.debug || {};
+      window.SoapyPanels.debug.filterPreview = {
+        metrics: previewMetrics,
+        queue: animatedPreviewScheduler.snapshot,
+        entries: function () {
+          return (state && state.bg && state.bg.images || []).map(function (entry) {
+            var runtime = entry.colorEffectRuntime || {};
+            return { id: entry.id, generation: runtime.mediaGeneration || 0,
+              quality: runtime.previewQuality ? runtime.previewQuality.current() : null,
+              width: runtime.animatedLastSource && runtime.animatedLastSource.width,
+              frameCount: runtime.animatedFrameOrder ? runtime.animatedFrameOrder.length : 0,
+              pixels: runtime.animatedFramePixels || 0,
+              active: !!runtime.animatedActiveRequest, pending: !!runtime.animatedWantedRequest,
+              key: runtime.animatedLastKey, error: runtime.error && runtime.error.message };
+          });
+        },
+      };
+
+      function scheduleAnimatedPreview(entry, force) {
+        if (document.hidden || continuousMediaVisible === false || !isAnimatedColorEffectEntry(entry)) return;
+        var effect = getEffectiveColorEffect(entry);
+        if (!effect || entry._colorEffectCompareOriginal) return;
+        var runtime = getColorEffectRuntime(entry);
+        var signature = getColorEffectSignature(effect);
+        if (runtime.failedSignature === signature) return;
+        var now = perfNow();
+        var video = isVideoBackground(entry) && getVideoRuntime(entry);
+        if (video && video.video.seeking) return;
+        var playing = !video || (!video.video.paused && !video.video.ended);
+        var frame = getAnimatedColorEffectFrame(entry);
+        if (!frame) return;
+        // Decoder callbacks can arrive 16/50 ms apart for a steady 30 FPS source.
+        // Rate-limit by media time so callback jitter does not discard valid frames.
+        var frameClock = frame.kind === "video" ? frame.mediaTimeMs : now;
+        if (!previewPolicy.frameDue(runtime.lastPreviewFrameClock, frameClock, playing, force)) return;
+        var key = animatedPreviewCacheKey(entry, runtime, signature, frame);
+        if (runtime.animatedFrames && runtime.animatedFrames[key]) {
+          runtime.animatedLastKey = key;
+          runtime.animatedLastSource = runtime.animatedFrames[key].bitmap;
+          runtime.animatedLastSignature = signature;
+          return true;
+        }
+        if ((runtime.animatedActiveRequest && runtime.animatedActiveRequest.cacheKey === key) ||
+            (runtime.animatedWantedRequest && runtime.animatedWantedRequest.cacheKey === key)) return;
+        runtime.lastPreviewFrameClock = frameClock;
+        requestAnimatedColorEffectFrame(entry, effect, frame, { priority: !!force }).catch(function () {});
+      }
+
+      function animatedPreviewDimension(entry, runtime, frame) {
+        if (!runtime.previewQuality) runtime.previewQuality = previewPolicy.createQuality(ANIMATED_EFFECT_PREVIEW_MAX_DIMENSION);
+        var size = getSourceSize(frame.source);
+        var source = Math.max(size.w || 1, size.h || 1);
+        var scale = (state.zoom || 1) * (window.devicePixelRatio || 1);
+        var display = Math.max(entry.width || size.w, entry.height || size.h) * scale;
+        var video = isVideoBackground(entry) && getVideoRuntime(entry);
+        return runtime.previewQuality.dimension(source, display, !!(video && (video.video.paused || video.video.ended)));
+      }
+
+      function animatedPreviewCacheKey(entry, runtime, signature, frame) {
+        return signature + "|" + (runtime.mediaGeneration || 0) + "|" +
+          animatedPreviewDimension(entry, runtime, frame) + "|" + frame.key;
+      }
+
+      function invalidateAnimatedPreview(entry) {
+        var runtime = getColorEffectRuntime(entry);
+        runtime.mediaGeneration = (runtime.mediaGeneration || 0) + 1;
+        runtime.failedSignature = null;
+        clearQueuedAnimatedColorEffectWork(runtime);
+        animatedPreviewScheduler.cancel(String(entry.id));
+        animatedPreviewProcessor.cancel("effect-animated:" + String(entry.id));
+      }
+
+      document.addEventListener("visibilitychange", function () {
+        animatedPreviewScheduler.setPaused(document.hidden || continuousMediaVisible === false);
+        var entries = state && state.bg && state.bg.images || [];
+        entries.forEach(function (entry) {
+          var runtime = getVideoRuntime(entry);
+          if (document.hidden && runtime && runtime.cancelPreviewCallback) runtime.cancelPreviewCallback();
+          if (!document.hidden) {
+            if (runtime && runtime.requestPreviewCallback) runtime.requestPreviewCallback();
+            scheduleAnimatedPreview(entry, true);
+          }
+        });
+        if (!document.hidden) { requestGifPlaybackFrame(); requestVideoPlaybackFrame(); }
+      });
 
       function isGifSource(value, mimeType) {
         if (gifMedia && typeof gifMedia.isGifSource === "function") {
@@ -707,7 +823,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         var runtime = getGifRuntime(entry);
         if (!runtime) return 0;
         if (!(runtime.startedAtMs >= 0)) runtime.startedAtMs = perfNow();
-        return Math.max(0, perfNow() - runtime.startedAtMs);
+        return Math.max(0, (runtime.continuousPausedAt != null ? runtime.continuousPausedAt : perfNow()) - runtime.startedAtMs);
       }
 
       function getGifFrameIndex(entry, options) {
@@ -729,7 +845,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function markGifEntryFrameDirty(entry) {
         if (!entry || !entry.id) return;
-        markBackgroundDirty({ entryId: entry.id });
+        if (getEffectiveColorEffect(entry) && !entry._colorEffectCompareOriginal) {
+          if (scheduleAnimatedPreview(entry, false)) markBackgroundDirty({ entryId: entry.id });
+        } else markBackgroundDirty({ entryId: entry.id });
       }
 
       function getAnimatedGifEntries() {
@@ -754,6 +872,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function handleGifPlaybackFrame() {
         gifPlaybackRaf = null;
+        if (document.hidden || !continuousMediaVisible) return;
         var entries = getAnimatedGifEntries();
         if (!entries.length) return;
         for (var i = 0; i < entries.length; i++) {
@@ -779,6 +898,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         entry.durationMs = decoded.durationMs || 0;
         entry.gifDecodePending = false;
         entry.gifDecodeError = null;
+        entry.gifDecodeErrorCode = null;
         entry.gifRuntime = decoded;
         entry.gifRuntime.startedAtMs = perfNow();
         entry.gifRuntime.lastFrameIndex = -1;
@@ -788,57 +908,141 @@ window.SoapyPanels = window.SoapyPanels || {};
         return true;
       }
 
+      var guardedMediaController = new AbortController();
+      var guardedMediaPending = 0;
+      function cancelGuardedMediaLoads() {
+        guardedMediaController.abort();
+        guardedMediaController = new AbortController();
+      }
+      function gifErrorText(error) {
+        var code = error && error.code || "GIF_UNREADABLE";
+        var supported = ["GIF_INVALID", "GIF_INPUT_LIMIT", "GIF_DIMENSION_LIMIT", "GIF_FRAME_LIMIT", "GIF_DECODED_LIMIT", "GIF_SHARED_LIMIT", "GIF_TIMEOUT", "GIF_WORKER_ERROR"];
+        if (supported.indexOf(code) < 0) code = "GIF_UNREADABLE";
+        return tr("gifSafety." + code);
+      }
+      function reportGifImportError(name, error) {
+        if (error && error.name === "AbortError") return;
+        var message = tr("gifSafety.importRejected", { name: name || "GIF", reason: gifErrorText(error) });
+        if (statusEl) i18n.bind(statusEl, "textContent", function () { return tr("gifSafety.importRejected", { name: name || "GIF", reason: gifErrorText(error) }); });
+        alert(message);
+      }
+      function createGifPlaceholder(error) {
+        var image = document.createElement("canvas");
+        image.width = 128; image.height = 96;
+        var ctx = image.getContext("2d");
+        ctx.fillStyle = "#333"; ctx.fillRect(0, 0, 128, 96);
+        ctx.strokeStyle = "#ffbd66"; ctx.lineWidth = 3;
+        ctx.strokeRect(2, 2, 124, 92);
+        ctx.fillStyle = "#ffbd66"; ctx.font = "bold 18px sans-serif";
+        ctx.textAlign = "center"; ctx.fillText("GIF !", 64, 53);
+        image._soapyGifError = error;
+        return image;
+      }
+      // Capture the caller's handlers, then substitute a worker-owned poster canvas
+      // before invoking them. Raw GIF bytes never reach an HTMLImageElement.
+      function loadGuardedMediaImage(original, source, replace, options) {
+        options = options || {};
+        var loaded = original.onload, failed = original.onerror;
+        var signal = guardedMediaController.signal;
+        var fileName = original.dataset && original.dataset.fileName;
+        guardedMediaPending++;
+        var task = gifMedia.loadImage(source, {
+          blob: options.blob, gif: options.gif, signal: signal,
+        });
+        return task.then(function (image) {
+          if (signal.aborted) {
+            if (image._soapyGifRuntime) image._soapyGifRuntime.release();
+            if (options.cancel) options.cancel(new DOMException("Canceled", "AbortError"));
+            return;
+          }
+          if (fileName && image.dataset) image.dataset.fileName = fileName;
+          replace(image);
+          try {
+            if (loaded) loaded();
+            if (image._soapyGifRuntime && !image._soapyGifAdopted) image._soapyGifRuntime.release();
+          }
+          catch (error) {
+            if (image._soapyGifRuntime) image._soapyGifRuntime.release();
+            throw error;
+          }
+        }, function (error) {
+          if (signal.aborted || error.name === "AbortError") {
+            if (options.cancel) options.cancel(error);
+            return;
+          }
+          if (options.placeholder) {
+            var image = createGifPlaceholder(error);
+            replace(image);
+            if (loaded) loaded();
+          } else {
+            if (failed) failed(error);
+            if (options.report !== false) reportGifImportError(options.name || fileName, error);
+          }
+        }).finally(function () { guardedMediaPending--; });
+      }
+      function assertGifExportReady() {
+        var images = state && state.bg && state.bg.images || [];
+        var blocked = images.filter(function (entry) { return entry.gifDecodePending || entry.gifDecodeError; });
+        if (guardedMediaPending || blocked.length) {
+          throw new Error(tr("gifSafety.exportBlocked", {
+            names: blocked.map(function (entry) { return entry.name || "GIF"; }).join(", ") || tr("gifSafety.loading"),
+          }));
+        }
+      }
       function initializeGifEntry(entry, options) {
         if (!entry || !gifMedia || !isGifBackground(entry)) return Promise.resolve(null);
         options = options || {};
-        var token = ((entry.gifDecodeToken || 0) + 1);
+        if (entry.gifRuntime) return Promise.resolve(entry.gifRuntime);
+        if (entry.gifDecodeError && !options.retry) return Promise.resolve(null);
+        if (entry.gifDecodeController) entry.gifDecodeController.abort();
+        var controller = new AbortController();
+        entry.gifDecodeController = controller;
+        var token = (entry.gifDecodeToken || 0) + 1;
         entry.gifDecodeToken = token;
         entry.gifDecodePending = true;
         entry.gifDecodeError = null;
-
-        var decodePromise = null;
-        if (options.blob) {
-          decodePromise = gifMedia.decodeBlob(options.blob);
-        } else if (typeof options.src === "string" && options.src) {
-          var blobFromDataUrl = null;
-          if (options.src.indexOf("data:") === 0 && typeof dataUrlToBlob === "function") {
-            blobFromDataUrl = dataUrlToBlob(options.src);
+        refreshBackgroundImageList();
+        var decodeOptions = { signal: controller.signal };
+        return (options.blob ? gifMedia.decodeBlob(options.blob, decodeOptions)
+          : gifMedia.decodeSource(options.src || entry.src, decodeOptions)).then(function (decoded) {
+          if (entry.gifDecodeToken !== token || (entry.id && getBackgroundImageById(entry.id) !== entry)) {
+            decoded.release(); return null;
           }
-          decodePromise = blobFromDataUrl
-            ? gifMedia.decodeBlob(blobFromDataUrl)
-            : gifMedia.decodeSource(options.src);
-        } else if (typeof entry.src === "string" && entry.src) {
-          var entryBlobFromDataUrl = null;
-          if (entry.src.indexOf("data:") === 0 && typeof dataUrlToBlob === "function") {
-            entryBlobFromDataUrl = dataUrlToBlob(entry.src);
-          }
-          decodePromise = entryBlobFromDataUrl
-            ? gifMedia.decodeBlob(entryBlobFromDataUrl)
-            : gifMedia.decodeSource(entry.src);
-        }
-
-        if (!decodePromise) {
+          entry.image = decoded.frames[0].canvas;
+          installGifRuntime(entry, decoded);
+          updateBackgroundDisplaySource(entry);
+          draw();
+          return decoded;
+        }, function (error) {
+          if (entry.gifDecodeToken !== token || error.name === "AbortError") return null;
           entry.gifDecodePending = false;
-          return Promise.resolve(null);
+          entry.gifDecodeError = gifErrorText(error);
+          entry.gifDecodeErrorCode = error.code || "GIF_UNREADABLE";
+          refreshBackgroundImageList();
+          return null;
+        });
+      }
+      function appendGifSafetyStatus(container, entry) {
+        if (!entry.gifDecodePending && !entry.gifDecodeError) return;
+        var status = document.createElement("div");
+        status.className = "gif-safety-status";
+        container.appendChild(status);
+        container = status;
+        var label = document.createElement("span");
+        label.className = "bg-image-session-badge";
+        i18n.bind(label, "textContent", function () { return entry.gifDecodePending ? tr("gifSafety.loading") : tr("gifSafety.blocked", { reason: gifErrorText({ code: entry.gifDecodeErrorCode }) }); });
+        label.setAttribute("role", "note");
+        container.appendChild(label);
+        if (entry.gifDecodeErrorCode === "GIF_SHARED_LIMIT") {
+          var retry = document.createElement("button");
+          retry.className = "gif-safety-retry";
+          retry.type = "button"; i18n.setText(retry, "gifSafety.retry");
+          retry.addEventListener("click", function (event) {
+            event.stopPropagation();
+            initializeGifEntry(entry, { retry: true, blob: bgSourceBlobCache[String(entry.id)] });
+          });
+          container.appendChild(retry);
         }
-
-        return decodePromise.then(
-          function (decoded) {
-            if (!entry || entry.gifDecodeToken !== token) return null;
-            if (entry.id && getBackgroundImageById(entry.id) !== entry) return null;
-            installGifRuntime(entry, decoded);
-            return decoded;
-          },
-          function (error) {
-            if (!entry || entry.gifDecodeToken !== token) return null;
-            entry.gifDecodePending = false;
-            entry.gifDecodeError = error && error.message ? error.message : String(error);
-            try {
-              console.warn("Unable to decode GIF media.", entry.gifDecodeError);
-            } catch (_e) { }
-            return null;
-          },
-        );
       }
 
       function isVideoSource(value, mimeType) {
@@ -929,7 +1133,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         var runtime = getVideoRuntime(entry);
         var video = runtime && runtime.video ? runtime.video : entry.image;
         if (!video) return;
-        entry.videoPaused = !!video.paused;
+        entry.videoPaused = continuousPausedVideos && continuousPausedVideos.has(entry) ? false : !!video.paused;
         entry.videoMuted =
           runtime && runtime.firstFramePriming && typeof runtime.primeMutedBefore === "boolean"
             ? runtime.primeMutedBefore
@@ -947,6 +1151,10 @@ window.SoapyPanels = window.SoapyPanels || {};
       function markVideoEntryFrameDirty(entry) {
         if (!entry || !entry.id) return;
         syncVideoEntryState(entry);
+        if (getEffectiveColorEffect(entry) && !entry._colorEffectCompareOriginal) {
+          scheduleAnimatedPreview(entry, false);
+          return;
+        }
         if (entry.renderAboveBubbles === true) {
           stageNeedsRender = true;
         } else {
@@ -958,6 +1166,8 @@ window.SoapyPanels = window.SoapyPanels || {};
       function installVideoRuntime(entry, video, options) {
         if (!entry || !video) return false;
         options = options || {};
+        var previousRuntime = getVideoRuntime(entry);
+        if (previousRuntime && previousRuntime.cleanup) previousRuntime.cleanup();
         entry.mediaKind = "video";
         entry.mimeType = "video/mp4";
         entry.image = video;
@@ -998,23 +1208,69 @@ window.SoapyPanels = window.SoapyPanels || {};
           draw();
         }
 
-        function handleVideoFrame() {
+        function handleSeeking() {
+          runtime.previewFrameKey = null;
+          runtime.previewMediaTimeMs = null;
+          invalidateAnimatedPreview(entry);
+        }
+
+        function cancelPreviewCallback() {
+          if (runtime.previewCallback != null && video.cancelVideoFrameCallback) {
+            video.cancelVideoFrameCallback(runtime.previewCallback);
+          }
+          runtime.previewCallback = null;
+        }
+        function requestPreviewCallback() {
+          if (document.hidden || !continuousMediaVisible || video.paused || video.ended || runtime.previewCallback != null ||
+              typeof video.requestVideoFrameCallback !== "function") return;
+          runtime.previewCallback = video.requestVideoFrameCallback(function (_now, metadata) {
+            runtime.previewCallback = null;
+            runtime.previewFrameKey = String(metadata.presentedFrames) + ":" + String(metadata.mediaTime);
+            runtime.previewMediaTimeMs = metadata.mediaTime * 1000;
+            markVideoEntryFrameDirty(entry);
+            if (perfNow() - runtime.lastControlSyncMs > 200) {
+              runtime.lastControlSyncMs = perfNow();
+              syncVideoControlValues(entry);
+            }
+            requestPreviewCallback();
+          });
+        }
+        runtime.cancelPreviewCallback = cancelPreviewCallback;
+        runtime.requestPreviewCallback = requestPreviewCallback;
+
+        function handleVideoFrame(event) {
           runtime.ready = video.readyState >= 2 || runtime.ready;
           syncVideoEntryState(entry);
           syncVideoControlValues(entry);
-          markVideoEntryFrameDirty(entry);
+          if (event && event.type === "seeked") {
+            runtime.previewFrameKey = "seek:" + String(video.currentTime);
+            runtime.previewMediaTimeMs = video.currentTime * 1000;
+            scheduleAnimatedPreview(entry, true);
+          }
+          if (!event || event.type !== "timeupdate" || typeof video.requestVideoFrameCallback !== "function")
+            markVideoEntryFrameDirty(entry);
           if (options.primeFirstFrame !== false) primeVideoFirstFrame(entry);
-          draw();
         }
 
         function handlePlaybackChange() {
+          if (continuousMediaVisible === false && !video.paused) {
+            continuousPausedVideos.set(entry, video); video.pause();
+          }
           syncVideoEntryState(entry);
           syncVideoControlValues(entry);
-          if (!video.paused && !video.ended) requestVideoPlaybackFrame();
+          if (!video.paused && !video.ended) {
+            requestPreviewCallback();
+            if (typeof video.requestVideoFrameCallback !== "function") requestVideoPlaybackFrame();
+          } else {
+            cancelPreviewCallback();
+            scheduleAnimatedPreview(entry, true);
+          }
         }
 
         runtime.cleanup = function () {
+          cancelPreviewCallback();
           try {
+            video.removeEventListener("seeking", handleSeeking);
             video.removeEventListener("loadedmetadata", handleLoadedMetadata);
             video.removeEventListener("loadeddata", handleVideoFrame);
             video.removeEventListener("seeked", handleVideoFrame);
@@ -1025,6 +1281,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           } catch (_e) { }
         };
 
+        video.addEventListener("seeking", handleSeeking);
         video.addEventListener("loadedmetadata", handleLoadedMetadata);
         video.addEventListener("loadeddata", handleVideoFrame);
         video.addEventListener("seeked", handleVideoFrame);
@@ -1157,7 +1414,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         for (var i = 0; i < images.length; i++) {
           var runtime = getVideoRuntime(images[i]);
           var video = runtime && runtime.video ? runtime.video : null;
-          if (video && !video.paused && !video.ended) entries.push(images[i]);
+          if (video && !video.paused && !video.ended && typeof video.requestVideoFrameCallback !== "function") entries.push(images[i]);
         }
         return entries;
       }
@@ -1175,6 +1432,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function handleVideoPlaybackFrame() {
         videoPlaybackRaf = null;
+        if (document.hidden) return;
         var entries = getPlayingVideoEntries();
         if (!entries.length) return;
         var now = perfNow();
@@ -1182,7 +1440,14 @@ window.SoapyPanels = window.SoapyPanels || {};
           var entry = entries[i];
           var runtime = getVideoRuntime(entry);
           if (!runtime) continue;
-          markVideoEntryFrameDirty(entry);
+          var quality = runtime.video.getVideoPlaybackQuality ? runtime.video.getVideoPlaybackQuality() : null;
+          var frameKey = quality ? quality.totalVideoFrames : Math.floor(runtime.video.currentTime * 30);
+          if (runtime.fallbackFrameKey !== frameKey) {
+            runtime.fallbackFrameKey = frameKey;
+            runtime.previewFrameKey = "fallback:" + frameKey;
+            runtime.previewMediaTimeMs = runtime.video.currentTime * 1000;
+            markVideoEntryFrameDirty(entry);
+          }
           if (now - (runtime.lastControlSyncMs || 0) > 200) {
             runtime.lastControlSyncMs = now;
             syncVideoControlValues(entry);
@@ -1205,9 +1470,9 @@ window.SoapyPanels = window.SoapyPanels || {};
           : 0;
         var playButton = row.querySelector("[data-bg-video-action='toggle-play']");
         if (playButton) {
-          playButton.textContent = paused ? "Play" : "Pause";
-          playButton.setAttribute("aria-label", paused ? "Play video" : "Pause video");
-          playButton.title = paused ? "Play video" : "Pause video";
+          i18n.bind(playButton, "textContent", function () { return paused ? tr("ui.play") : tr("ui.pause"); });
+          i18n.setAttribute(playButton, "aria-label", paused ? "ui.play_video" : "ui.pause_video");
+          i18n.bind(playButton, "title", function () { return paused ? tr("ui.play_video") : tr("ui.pause_video"); });
         }
         var desiredMuted =
           runtime && runtime.firstFramePriming && typeof runtime.primeMutedBefore === "boolean"
@@ -1215,9 +1480,9 @@ window.SoapyPanels = window.SoapyPanels || {};
             : !!video.muted;
         var muteButton = row.querySelector("[data-bg-video-action='toggle-mute']");
         if (muteButton) {
-          muteButton.textContent = desiredMuted ? "Unmute" : "Mute";
-          muteButton.setAttribute("aria-label", desiredMuted ? "Unmute video" : "Mute video");
-          muteButton.title = desiredMuted ? "Unmute video" : "Mute video";
+          i18n.bind(muteButton, "textContent", function () { return desiredMuted ? tr("ui.unmute") : tr("ui.mute"); });
+          i18n.setAttribute(muteButton, "aria-label", desiredMuted ? "ui.unmute_video" : "ui.mute_video");
+          i18n.bind(muteButton, "title", function () { return desiredMuted ? tr("ui.unmute_video") : tr("ui.mute_video"); });
         }
         var seek = row.querySelector("[data-bg-video-seek]");
         if (seek) {
@@ -1447,6 +1712,9 @@ window.SoapyPanels = window.SoapyPanels || {};
       window.addEventListener("soapy:locale-change", function () {
         syncImageEffectModeDropdown();
         if (imageEffectsEditorState.statusKey && imageEffectsStatusMessage) {
+          if (imageEffectsEditorState.statusParams && imageEffectsEditorState.statusParams.error) {
+            imageEffectsEditorState.statusParams.error = tr("effects.errorProcessing");
+          }
           var localizedStatus = tr(
             imageEffectsEditorState.statusKey,
             imageEffectsEditorState.statusParams,
@@ -1731,23 +1999,30 @@ window.SoapyPanels = window.SoapyPanels || {};
         }, 240);
       }
 
-      var rulerDrawPending = false;
+      var rulerDrawFrame = null;
+      var rulerNeedsSize = false;
+      var rulerNeedsLayout = false;
+      var rulerLastDrawKey = null;
       function requestRulerDraw() {
-        if (rulerDrawPending) return;
-        rulerDrawPending = true;
-        var raf =
-          typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
-            ? window.requestAnimationFrame
-            : function (cb) {
-              return setTimeout(cb, 16);
-            };
-        raf(function () {
-          rulerDrawPending = false;
-          drawRulers();
-        });
+        if (!state || !state.showRulers || rulerDrawFrame !== null) return;
+        rulerDrawFrame = requestAnimationFrame(flushRulerDraw);
+      }
+      function flushRulerDraw() {
+        if (rulerDrawFrame !== null) cancelAnimationFrame(rulerDrawFrame);
+        rulerDrawFrame = null;
+        if (!state || !state.showRulers) return;
+        if (rulerNeedsSize) {
+          var layout = rulerNeedsLayout;
+          rulerNeedsSize = rulerNeedsLayout = false;
+          sizeRulers({ skipLayout: !layout });
+        } else drawRulers();
       }
 
       function handleScrollerScroll(e) {
+        if (continuousPages && continuousPages.enabled()) {
+          scroller.scrollLeft = scroller.scrollTop = 0;
+          return;
+        }
         // In transform-camera mode we emulate scroll via translate3d; the native scroller should
         // remain pinned to (0,0). Avoid per-frame scrollLeft/Top reads/writes in the hot path
         // (applyTransformCamera); only correct it when an actual scroll event occurs.
@@ -1895,8 +2170,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
 
         if (bgImageSummaryEl) {
-          if (!hasImages) bgImageSummaryEl.textContent = tr("counts.noImages");
-          else bgImageSummaryEl.textContent = tr("counts.images", { count: backgroundCount });
+          if (!hasImages) i18n.setText(bgImageSummaryEl, "counts.noImages");
+          else i18n.setText(bgImageSummaryEl, "counts.images", { count: backgroundCount });
         }
       }
 
@@ -2856,7 +3131,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (winMaximizeBtn) {
           winMaximizeBtn.setAttribute(
             "aria-label",
-            electronWindowState.maximized ? "Restore window" : "Maximize window",
+            electronWindowState.maximized ? tr("ui.restore_window") : tr("window.maximize"),
           );
         }
       }
@@ -3105,7 +3380,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           canvasOnlyButton.type = "button";
 
-          canvasOnlyButton.textContent = tr("canvas.only.show");
+          i18n.setText(canvasOnlyButton, "canvas.only.show");
 
           viewDropdown.appendChild(canvasOnlyButton);
 
@@ -3127,7 +3402,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         canvasOnlyButton.type = "button";
 
-        canvasOnlyButton.title = "Toggle canvas-only view (Tab)";
+        i18n.setAttribute(canvasOnlyButton, "title", "ui.toggle_canvas_only_view_tab");
 
         canvasOnlyButton.setAttribute("aria-pressed", "false");
 
@@ -4670,6 +4945,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       var imageEffectPreviewTimer = null;
+      var imageEffectInputAt = 0;
 
       function normalizeColorEffect(value) {
         return colorEffects && typeof colorEffects.normalizeEffect === "function"
@@ -4739,7 +5015,9 @@ window.SoapyPanels = window.SoapyPanels || {};
                   : 0;
           return {
             source: videoSource,
-            key: "video:" + String(Math.max(0, Math.round(timeMs))),
+            key: "video:" + (options.mediaTimeMs == null && runtime && runtime.previewFrameKey != null
+              ? runtime.previewFrameKey : String(Math.max(0, Math.round(timeMs)))) ,
+            mediaTimeMs: options.mediaTimeMs == null && runtime && runtime.previewMediaTimeMs != null ? runtime.previewMediaTimeMs : timeMs,
             kind: "video",
           };
         }
@@ -4803,6 +5081,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function cacheAnimatedColorEffectFrame(entry, runtime, cacheKey, signature, bitmap) {
         ensureAnimatedColorEffectCache(runtime);
+        pruneAnimatedColorEffectCache(runtime, signature);
         removeAnimatedColorEffectFrame(runtime, cacheKey);
         var size = getSourceSize(bitmap);
         var pixels = Math.max(1, size.w || 1) * Math.max(1, size.h || 1);
@@ -4851,46 +5130,60 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function runNextAnimatedColorEffectRequest(entry, runtime) {
-        if (!entry || !runtime || runtime.animatedActiveRequest || !runtime.animatedWantedRequest)
-          return;
+        if (!entry || !runtime || runtime.animatedActiveRequest || !runtime.animatedWantedRequest) return;
         var request = runtime.animatedWantedRequest;
         runtime.animatedWantedRequest = null;
         runtime.animatedActiveRequest = request;
-        colorEffectProcessor
-          .process(request.source, request.effect, {
+        var queuedAt = perfNow();
+        var capturedAt = queuedAt;
+        animatedPreviewScheduler.schedule(String(entry.id), function () {
+          if (document.hidden || entry.colorEffectRuntime !== runtime || getBackgroundImageById(entry.id) !== entry ||
+              request.generation !== (runtime.mediaGeneration || 0) ||
+              getColorEffectSignature(getEffectiveColorEffect(entry)) !== request.signature) return null;
+          // Read the live source and its identity together at dispatch, never at queue insertion.
+          var frame = getAnimatedColorEffectFrame(entry);
+          if (!frame) return null;
+          request.cacheKey = animatedPreviewCacheKey(entry, runtime, request.signature, frame);
+          if (runtime.animatedFrames && runtime.animatedFrames[request.cacheKey]) return null;
+          capturedAt = perfNow();
+          previewMetrics.record("queueMs", capturedAt - queuedAt);
+          return animatedPreviewProcessor.process(frame.source, request.effect, {
             key: "effect-animated:" + String(entry.id),
-            maxDimension: ANIMATED_EFFECT_PREVIEW_MAX_DIMENSION,
-          })
-          .then(function (bitmap) {
-            runtime.animatedActiveRequest = null;
-            var liveEntry = getBackgroundImageById(entry.id);
-            var liveSignature = getColorEffectSignature(
-              liveEntry ? getEffectiveColorEffect(liveEntry) : null,
-            );
-            if (!bitmap || liveEntry !== entry || liveSignature !== request.signature) {
-              closeColorEffectBitmap(bitmap);
-              finishAnimatedColorEffectRequest(runtime, request, null, null);
-            } else {
-              cacheAnimatedColorEffectFrame(
-                entry,
-                runtime,
-                request.cacheKey,
-                request.signature,
-                bitmap,
-              );
-              runtime.error = null;
-              finishAnimatedColorEffectRequest(runtime, request, bitmap, null);
-              markBackgroundDirty({ entryId: entry.id });
-              draw();
-            }
-            runNextAnimatedColorEffectRequest(entry, runtime);
-          })
-          .catch(function (error) {
-            runtime.animatedActiveRequest = null;
-            runtime.error = error;
-            finishAnimatedColorEffectRequest(runtime, request, null, error);
-            runNextAnimatedColorEffectRequest(entry, runtime);
+            maxDimension: animatedPreviewDimension(entry, runtime, frame),
+            onTiming: previewMetrics.enabled ? function (timing) {
+              Object.keys(timing).forEach(function (key) { previewMetrics.record(key, timing[key]); });
+            } : null,
           });
+        }).then(function (bitmap) {
+          runtime.animatedActiveRequest = null;
+          if (bitmap && runtime.previewQuality) runtime.previewQuality.observe(perfNow() - queuedAt);
+          var valid = entry.colorEffectRuntime === runtime && getBackgroundImageById(entry.id) === entry &&
+            request.generation === (runtime.mediaGeneration || 0) &&
+            getColorEffectSignature(getEffectiveColorEffect(entry)) === request.signature;
+          if (!bitmap || !valid) {
+            closeColorEffectBitmap(bitmap);
+            finishAnimatedColorEffectRequest(runtime, request, null, null);
+          } else {
+            var elapsed = perfNow() - capturedAt;
+            cacheAnimatedColorEffectFrame(entry, runtime, request.cacheKey, request.signature, bitmap);
+            runtime.resultCapturedAt = capturedAt;
+            runtime.resultControlChangedAt = request.controlChangedAt;
+            runtime.error = null;
+            previewMetrics.record("resultAgeMs", elapsed);
+            finishAnimatedColorEffectRequest(runtime, request, bitmap, null);
+            markBackgroundDirty({ entryId: entry.id });
+          }
+          runNextAnimatedColorEffectRequest(entry, runtime);
+        }).catch(function (error) {
+          runtime.animatedActiveRequest = null;
+          runtime.error = error;
+          runtime.failedSignature = request.signature;
+          finishAnimatedColorEffectRequest(runtime, request, null, error);
+          finishAnimatedColorEffectRequest(runtime, runtime.animatedWantedRequest, null, error);
+          runtime.animatedWantedRequest = null;
+          if (String(imageEffectsEditorState.entryId) === String(entry.id))
+            setImageEffectsStatus("effects.errorPreview", true, { error: tr("effects.errorProcessing") });
+        });
       }
 
       function requestAnimatedColorEffectFrame(entry, effect, frame, options) {
@@ -4903,7 +5196,12 @@ window.SoapyPanels = window.SoapyPanels || {};
         var runtime = getColorEffectRuntime(entry);
         ensureAnimatedColorEffectCache(runtime);
         var signature = getColorEffectSignature(normalized);
-        var cacheKey = signature + "|" + frame.key;
+        if (runtime.requestedSignature !== signature) {
+          runtime.requestedSignature = signature;
+          runtime.mediaGeneration = (runtime.mediaGeneration || 0) + 1;
+          runtime.failedSignature = null;
+        }
+        var cacheKey = animatedPreviewCacheKey(entry, runtime, signature, frame);
         var cached = runtime.animatedFrames[cacheKey];
         if (cached && cached.bitmap) {
           runtime.animatedLastKey = cacheKey;
@@ -4938,7 +5236,8 @@ window.SoapyPanels = window.SoapyPanels || {};
           finishAnimatedColorEffectRequest(runtime, runtime.animatedWantedRequest, null, null);
         }
         var request = {
-          source: frame.source,
+          generation: runtime.mediaGeneration || 0,
+          controlChangedAt: options.controlChangedAt || 0,
           effect: normalized,
           signature: signature,
           cacheKey: cacheKey,
@@ -4958,13 +5257,22 @@ window.SoapyPanels = window.SoapyPanels || {};
         var runtime = getColorEffectRuntime(entry);
         ensureAnimatedColorEffectCache(runtime);
         var signature = getColorEffectSignature(effect);
-        var cacheKey = signature + "|" + frame.key;
+        var cacheKey = animatedPreviewCacheKey(entry, runtime, signature, frame);
         var cached = runtime.animatedFrames[cacheKey];
-        if (cached && cached.bitmap) return cached.bitmap;
-        requestAnimatedColorEffectFrame(entry, effect, frame, { priority: false }).catch(function () { });
-        if (runtime.animatedLastSignature === signature && runtime.animatedLastSource) {
-          return runtime.animatedLastSource;
+        var displayed = cached && cached.bitmap || runtime.animatedLastSource;
+        // Drawing is read-only: media events and the render coordinator schedule work.
+        if (displayed && runtime.lastDisplayedSource !== displayed) {
+          var now = perfNow();
+          if (runtime.lastDisplayedAt) previewMetrics.record("displayIntervalMs", now - runtime.lastDisplayedAt);
+          previewMetrics.record("displayAgeMs", now - runtime.resultCapturedAt);
+          if (runtime.resultControlChangedAt) {
+            previewMetrics.record("adjustmentMs", now - runtime.resultControlChangedAt);
+            runtime.resultControlChangedAt = 0;
+          }
+          runtime.lastDisplayedAt = now;
+          runtime.lastDisplayedSource = displayed;
         }
+        if (displayed) return displayed;
         return frame.source;
       }
 
@@ -4998,6 +5306,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         options = options || {};
         var runtime = entry.colorEffectRuntime;
         if (runtime) {
+          runtime.mediaGeneration = (runtime.mediaGeneration || 0) + 1;
+          animatedPreviewScheduler.cancel(String(entry.id));
           finishAnimatedColorEffectRequest(runtime, runtime.animatedWantedRequest, null, null);
           finishAnimatedColorEffectRequest(runtime, runtime.animatedActiveRequest, null, null);
           runtime.animatedWantedRequest = null;
@@ -5027,7 +5337,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           colorEffectProcessor.cancel("effect-draft:" + String(entry.id));
           if (options.keepFull !== true)
             colorEffectProcessor.cancel("effect-full:" + String(entry.id));
-          colorEffectProcessor.cancel("effect-animated:" + String(entry.id));
+          animatedPreviewProcessor.cancel("effect-animated:" + String(entry.id));
         }
         if (options.keepRuntime !== true) entry.colorEffectRuntime = null;
         delete entry._colorEffectDraft;
@@ -5080,7 +5390,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (colorEffectProcessor && entry.id != null) {
           colorEffectProcessor.cancel("effect-preview:" + String(entry.id));
           colorEffectProcessor.cancel("effect-draft:" + String(entry.id));
-          colorEffectProcessor.cancel("effect-animated:" + String(entry.id));
+          animatedPreviewProcessor.cancel("effect-animated:" + String(entry.id));
         }
         var draft = entry._colorEffectDraftActive === true
           ? normalizeColorEffect(entry._colorEffectDraft)
@@ -5113,7 +5423,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (isAnimatedColorEffectEntry(entry)) {
             clearQueuedAnimatedColorEffectWork(runtime);
             if (colorEffectProcessor && entry.id != null)
-              colorEffectProcessor.cancel("effect-animated:" + String(entry.id));
+              animatedPreviewProcessor.cancel("effect-animated:" + String(entry.id));
           }
           closeColorEffectBitmap(runtime[sourceSlot]);
           runtime[sourceSlot] = null;
@@ -5133,8 +5443,11 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (isAnimatedColorEffectEntry(entry)) {
           var animatedFrame = getAnimatedColorEffectFrame(entry, null);
           if (!animatedFrame) return Promise.reject(new Error(tr("effects.errorSource")));
+          var controlChangedAt = isDraft ? runtime.controlChangedAt : 0;
+          runtime.controlChangedAt = 0;
           return requestAnimatedColorEffectFrame(entry, normalized, animatedFrame, {
             priority: true,
+            controlChangedAt: controlChangedAt,
           });
         }
 
@@ -5280,7 +5593,8 @@ window.SoapyPanels = window.SoapyPanels || {};
           }
         }
         return Promise.all(work).catch(function (error) {
-          var detail = error && error.message ? error.message : tr("effects.errorProcessing");
+          console.error("Image effect processing failed", error);
+          var detail = tr("effects.errorProcessing");
           throw new Error(tr("effects.errorExport", { error: detail }));
         });
       }
@@ -5357,7 +5671,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function setImageEffectsCompareStatus(key) {
         if (imageEffectsCompareStatus) {
-          imageEffectsCompareStatus.textContent = key ? tr(key) : "";
+          i18n.bind(imageEffectsCompareStatus, "textContent", function () { return key ? tr(key) : ""; });
         }
       }
 
@@ -5479,6 +5793,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function guardImageEffectsReviewKeydown(event) {
+        if (activeCanvasColorSampler || (linuxColorPicker && linuxColorPicker.isOpen())) return;
         if (!imageEffectsEditorState.entryId) return;
         var key = String(event.key || "");
         var lower = key.toLowerCase();
@@ -5559,7 +5874,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         var labelKey = getImageEffectModeLabelKey(mode);
         if (imageEffectModeButtonLabel) {
           imageEffectModeButtonLabel.setAttribute("data-i18n", labelKey);
-          imageEffectModeButtonLabel.textContent = tr(labelKey);
+          i18n.bind(imageEffectModeButtonLabel, "textContent", function () { return tr(labelKey); });
         }
         if (imageEffectModeToggle) {
           imageEffectModeToggle.disabled = !!(imageEffectMode && imageEffectMode.disabled);
@@ -5716,7 +6031,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           imageEffectMode.value === "none";
         var labelKey = removing ? "effects.removeEffect" : "effects.applyEffect";
         imageEffectApplyButton.setAttribute("data-i18n", labelKey);
-        imageEffectApplyButton.textContent = tr(labelKey);
+        i18n.bind(imageEffectApplyButton, "textContent", function () { return tr(labelKey); });
         imageEffectApplyButton.disabled =
           !imageEffectsEditorState.entryId ||
           !isImageEffectDraftChanged() ||
@@ -5755,7 +6070,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (imageEffectModeDescription) {
           var descriptionKey = getImageEffectModeDescriptionKey(mode);
           imageEffectModeDescription.setAttribute("data-i18n", descriptionKey);
-          imageEffectModeDescription.textContent = tr(descriptionKey);
+          i18n.bind(imageEffectModeDescription, "textContent", function () { return tr(descriptionKey); });
         }
         if (imageEffectStrengthField) imageEffectStrengthField.hidden = mode === "none";
         if (imageEffectAmount) imageEffectAmount.disabled = mode === "none";
@@ -5846,6 +6161,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
         var draft = readImageEffectControls();
         imageEffectsEditorState.draft = cloneColorEffect(draft);
+        getColorEffectRuntime(entry).controlChangedAt = imageEffectInputAt;
         if (draft) imageEffectsEditorState.draftsByType[draft.type] = cloneColorEffect(draft);
         entry._colorEffectDraftActive = true;
         entry._colorEffectDraft = cloneColorEffect(draft);
@@ -5860,7 +6176,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (isAnimatedColorEffectEntry(entry)) {
             clearQueuedAnimatedColorEffectWork(runtime);
             if (colorEffectProcessor && entry.id != null) {
-              colorEffectProcessor.cancel("effect-animated:" + String(entry.id));
+              animatedPreviewProcessor.cancel("effect-animated:" + String(entry.id));
             }
           }
           closeColorEffectBitmap(runtime.draftSource);
@@ -5893,7 +6209,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             imageEffectsEditorState.processing = false;
             imageEffectsEditorState.error = error;
             setImageEffectsStatus("effects.errorPreview", true, {
-              error: error && error.message ? error.message : tr("effects.errorProcessing"),
+              error: tr("effects.errorProcessing"),
             });
             syncImageEffectPrimaryAction();
             throw error;
@@ -5903,7 +6219,11 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function scheduleImageEffectDraft(delay) {
-        if (imageEffectPreviewTimer !== null) clearTimeout(imageEffectPreviewTimer);
+        imageEffectInputAt = perfNow();
+        if (imageEffectPreviewTimer !== null) {
+          if (delay !== 0) return;
+          clearTimeout(imageEffectPreviewTimer);
+        }
         imageEffectsEditorState.pendingPreview = true;
         imageEffectsEditorState.error = null;
         if (readImageEffectControls()) setImageEffectsStatus("effects.processing", false);
@@ -5912,7 +6232,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         imageEffectPreviewTimer = setTimeout(function () {
           imageEffectPreviewTimer = null;
           renderImageEffectDraft().catch(function () { });
-        }, typeof delay === "number" ? Math.max(0, delay) : 90);
+        }, delay === 0 ? 0 : 32);
       }
 
       function openImageEffectsEditor(entry, trigger) {
@@ -5943,7 +6263,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         delete entry._colorEffectCompareOriginal;
         writeImageEffectControls(imageEffectsEditorState.draft);
         if (imageEffectsTargetName) {
-          imageEffectsTargetName.textContent = tr("effects.editing", {
+          i18n.setText(imageEffectsTargetName, "effects.editing", {
             name: entry.name || tr("effects.unnamedLayer"),
           });
         }
@@ -5980,7 +6300,7 @@ window.SoapyPanels = window.SoapyPanels || {};
               imageEffectsEditorState.processing = false;
               imageEffectsEditorState.error = error;
               setImageEffectsStatus("effects.errorPreview", true, {
-                error: error && error.message ? error.message : tr("effects.errorProcessing"),
+                error: tr("effects.errorProcessing"),
               });
               syncImageEffectPrimaryAction();
             });
@@ -6003,9 +6323,10 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (isAnimatedColorEffectEntry(entry) && cancelDraft !== false) {
             finishAnimatedColorEffectRequest(runtime, runtime.animatedWantedRequest, null, null);
             runtime.animatedWantedRequest = null;
+            runtime.mediaGeneration = (runtime.mediaGeneration || 0) + 1;
             clearAnimatedColorEffectCache(runtime);
             if (colorEffectProcessor)
-              colorEffectProcessor.cancel("effect-animated:" + String(entry.id));
+              animatedPreviewProcessor.cancel("effect-animated:" + String(entry.id));
           }
           if (cancelDraft !== false) {
             closeColorEffectBitmap(runtime.draftSource);
@@ -6126,7 +6447,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         } catch (error) {
           imageEffectsEditorState.error = error;
           setImageEffectsStatus("effects.errorPreview", true, {
-            error: error && error.message ? error.message : tr("effects.errorProcessing"),
+            error: tr("effects.errorProcessing"),
           });
           syncImageEffectPrimaryAction();
         }
@@ -6145,6 +6466,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function setSelectedBackgroundImage(imageOrId, options) {
+        if (imageOrId != null) clearBubbleAlignment();
 
         var nextId = null;
 
@@ -6643,6 +6965,10 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function syncPanelsAfterSelectionChange() {
+        if (alignmentController) {
+          var alignmentState = alignmentController.inspect();
+          if (alignmentState.active && alignmentState.selectionId !== state.selectedId) clearBubbleAlignment();
+        }
         if (shouldDeferSelectionUiUpdates()) {
           scheduleSelectionPanelSync(selectionUiRevision);
           return;
@@ -6985,7 +7311,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         var opacity = Math.round(Math.max(0, Math.min(1, opacityRaw)) * 100);
 
-        var displayName = entry && entry.name ? entry.name : "Image " + (index + 1);
+        var displayName = entry && entry.name ? entry.name : tr("ui.image_number", { number: index + 1 });
 
         var metaParts = [];
 
@@ -6997,7 +7323,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           meta: metaParts.join(" x "),
 
-          badge: opacity + "% opacity",
+          badge: tr("ui.opacityPercent", { percent: opacity }),
 
           badgeValue: opacity,
 
@@ -7172,7 +7498,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         seek.value = String(entry && isFinite(entry.currentTimeMs) ? entry.currentTimeMs / 1000 : 0);
 
-        seek.setAttribute("aria-label", "Seek video");
+        i18n.setAttribute(seek, "aria-label", "ui.seek_video");
 
         controls.appendChild(seek);
 
@@ -7208,6 +7534,11 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (!video) return;
 
         if (action === "toggle-play") {
+          if (continuousMediaVisible === false) {
+            if (continuousPausedVideos.has(entry)) continuousPausedVideos.delete(entry);
+            else continuousPausedVideos.set(entry, video);
+            syncVideoEntryState(entry); syncVideoControlValues(entry); return;
+          }
 
           if (video.paused || video.ended) {
             if (runtime) runtime.userPlaybackRequested = true;
@@ -7750,9 +8081,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (bgImageSummaryEl) {
 
-          if (!hasImages) bgImageSummaryEl.textContent = tr("counts.noImages");
+          if (!hasImages) i18n.setText(bgImageSummaryEl, "counts.noImages");
 
-          else bgImageSummaryEl.textContent = tr("counts.images", { count: backgroundEntries.length });
+          else i18n.setText(bgImageSummaryEl, "counts.images", { count: backgroundEntries.length });
 
         }
 
@@ -7789,10 +8120,10 @@ window.SoapyPanels = window.SoapyPanels || {};
             : isGifBackground(cacheEntry)
               ? "gif"
               : "";
-          var cacheEffect = getColorEffectSignature(cacheEntry && cacheEntry.colorEffect);
+          var cacheEffect = getColorEffectSignature(cacheEntry && cacheEntry.colorEffect) + ":" + (cacheEntry && cacheEntry.gifDecodeError || "") + ":" + (cacheEntry && cacheEntry.gifDecodePending || false);
           nextCacheParts.push(cacheId + ":" + cacheName + ":" + cacheOpacity + ":" + cacheMedia + ":" + cacheEffect);
         }
-        var nextCacheKey = nextCacheParts.join("|");
+        var nextCacheKey = i18n.getLocale() + "|" + nextCacheParts.join("|");
 
         if (
           bgImageListCacheKey === nextCacheKey &&
@@ -7859,6 +8190,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             preview.textContent = "MP4";
 
+          } else if (isGifBackground(entry)) {
+            preview.textContent = entry.gifDecodeError ? "GIF !" : "GIF";
+            preview.title = entry.gifDecodeError ? gifErrorText({ code: entry.gifDecodeErrorCode }) : "GIF";
           } else if (entry.image) {
 
             var ratio = entry.image.naturalWidth && entry.image.naturalHeight
@@ -7895,31 +8229,28 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           titleSpan.className = "bg-image-title";
 
-          titleSpan.textContent =
-
-            entry && entry.name
-
-              ? entry.name
-
-              : "Image " + (j + 1);
+          if (entry && entry.name) titleSpan.textContent = entry.name;
+          else i18n.setText(titleSpan, "ui.image_number", { number: j + 1 });
 
           var metaSpan = document.createElement("span");
 
           metaSpan.className = "bg-image-meta";
 
-          metaSpan.textContent = description.meta || "Original size";
+          if (description.meta) metaSpan.textContent = description.meta;
+          else i18n.setText(metaSpan, "ui.originalSize");
 
           selectBtn.appendChild(titleSpan);
 
           selectBtn.appendChild(metaSpan);
+          appendGifSafetyStatus(row, entry);
 
           if (isVideoBackground(entry)) {
             var sessionBadge = document.createElement("span");
-            var sessionBadgeDescription = tr("projectSafety.badgeDescription");
+
             sessionBadge.className = "bg-image-session-badge";
-            sessionBadge.textContent = tr("projectSafety.badge");
-            sessionBadge.title = sessionBadgeDescription;
-            sessionBadge.setAttribute("aria-label", sessionBadgeDescription);
+            i18n.setText(sessionBadge, "projectSafety.badge");
+            i18n.setAttribute(sessionBadge, "title", "projectSafety.badgeDescription");
+            i18n.setAttribute(sessionBadge, "aria-label", "projectSafety.badgeDescription");
             sessionBadge.setAttribute("role", "note");
             selectBtn.appendChild(sessionBadge);
           }
@@ -7928,7 +8259,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (activeColorEffect) {
             var effectBadge = document.createElement("span");
             effectBadge.className = "bg-image-effect-badge";
-            effectBadge.textContent = tr("effects.badge", {
+            i18n.setText(effectBadge, "effects.badge", {
               effect: getColorEffectName(activeColorEffect),
             });
             selectBtn.appendChild(effectBadge);
@@ -7940,7 +8271,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           var opacityLabel = document.createElement("label");
 
-          opacityLabel.textContent = "Opacity";
+          i18n.setText(opacityLabel, "common.opacity");
 
           var baseOpacity =
 
@@ -8020,25 +8351,25 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           actions.appendChild(
 
-            createBgImageActionButton("up", "Bring forward", "Up", atTop),
+            createBgImageActionButton("up", tr("docker.bringForward"), tr("ui.up"), atTop),
 
           );
 
           actions.appendChild(
 
-            createBgImageActionButton("down", "Send backward", "Down", atBottom),
+            createBgImageActionButton("down", tr("docker.sendBackward"), tr("ui.down"), atBottom),
 
           );
 
           actions.appendChild(
 
-            createBgImageActionButton("front", "Bring to front", "Front", atTop),
+            createBgImageActionButton("front", tr("ui.bring_to_front"), tr("ui.front"), atTop),
 
           );
 
           actions.appendChild(
 
-            createBgImageActionButton("back", "Send to back", "Back", atBottom),
+            createBgImageActionButton("back", tr("ui.send_to_back"), tr("ui.back"), atBottom),
 
           );
 
@@ -8057,7 +8388,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           actions.appendChild(
 
-            createBgImageActionButton("remove", "Remove image", "Remove", false),
+            createBgImageActionButton("remove", tr("ui.remove_image"), tr("ui.remove"), false),
 
           );
 
@@ -8287,7 +8618,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           var src = typeof entry.src === "string" ? entry.src.trim() : "";
 
-          if (!id || !src || seen[id]) continue;
+          if (!id || (!src && !entry.loadErrorCode) || seen[id]) continue;
 
           seen[id] = true;
 
@@ -8318,6 +8649,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                 : "",
 
             src: src,
+            loadErrorCode: entry.loadErrorCode || null,
 
             category: categoryMeta.category,
 
@@ -8452,6 +8784,13 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         }
 
+        // Linux places the bundled Soapy category last without changing the
+        // shared manifest, sticker references, or the order of other groups.
+        if (appEdition === "linux-community" && groupMap.soapy) {
+          groups.splice(groups.indexOf(groupMap.soapy), 1);
+          groups.push(groupMap.soapy);
+        }
+
         var frag = document.createDocumentFragment();
 
         for (var gi = 0; gi < groups.length; gi++) {
@@ -8561,10 +8900,10 @@ window.SoapyPanels = window.SoapyPanels || {};
           var cacheName = cacheEntry && typeof cacheEntry.name === "string" ? cacheEntry.name : "";
           var cacheOpacity = cacheEntry && cacheEntry.opacity != null && isFinite(cacheEntry.opacity) ? String(Math.round(cacheEntry.opacity * 1000)) : "null";
           var cacheAbove = cacheEntry && cacheEntry.renderAboveBubbles === true ? "1" : "0";
-          var cacheEffect = getColorEffectSignature(cacheEntry && cacheEntry.colorEffect);
+          var cacheEffect = getColorEffectSignature(cacheEntry && cacheEntry.colorEffect) + ":" + (cacheEntry && cacheEntry.gifDecodeError || "") + ":" + (cacheEntry && cacheEntry.gifDecodePending || false);
           nextCacheParts.push(cacheId + ":" + cacheName + ":" + cacheOpacity + ":" + cacheAbove + ":" + cacheEffect);
         }
-        var nextCacheKey = nextCacheParts.join("|");
+        var nextCacheKey = i18n.getLocale() + "|" + nextCacheParts.join("|");
 
         if (
           stickerLayerListCacheKey === nextCacheKey &&
@@ -8638,7 +8977,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           var stickerName = entry && entry.name ? entry.name : "Sticker " + (j + 1);
 
-          selectBtn.setAttribute("aria-label", "Select " + stickerName);
+          i18n.setAttribute(selectBtn, "aria-label", "ui.select_value0", { value0: stickerName });
 
           selectBtn.title = stickerName;
 
@@ -8672,7 +9011,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (stickerColorEffect) {
             var stickerEffectBadge = document.createElement("span");
             stickerEffectBadge.className = "sticker-layer-effect-badge";
-            stickerEffectBadge.textContent = tr("effects.badge", {
+            i18n.setText(stickerEffectBadge, "effects.badge", {
               effect: getColorEffectName(stickerColorEffect),
             });
             selectBtn.appendChild(stickerEffectBadge);
@@ -8681,6 +9020,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           var description = describeBackgroundImage(entry, entryIndex);
 
           rowMain.appendChild(selectBtn);
+          appendGifSafetyStatus(row, entry);
 
           var actions = document.createElement("div");
 
@@ -8703,25 +9043,25 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           actions.appendChild(
 
-            createBgImageActionButton("up", "Bring forward", "Up", disableUp),
+            createBgImageActionButton("up", tr("docker.bringForward"), tr("ui.up"), disableUp),
 
           );
 
           actions.appendChild(
 
-            createBgImageActionButton("down", "Send backward", "Down", disableDown),
+            createBgImageActionButton("down", tr("docker.sendBackward"), tr("ui.down"), disableDown),
 
           );
 
           actions.appendChild(
 
-            createBgImageActionButton("front", "Bring to front", "Front", disableFront),
+            createBgImageActionButton("front", tr("ui.bring_to_front"), tr("ui.front"), disableFront),
 
           );
 
           actions.appendChild(
 
-            createBgImageActionButton("back", "Send to back", "Back", disableBack),
+            createBgImageActionButton("back", tr("ui.send_to_back"), tr("ui.back"), disableBack),
 
           );
 
@@ -8740,7 +9080,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           actions.appendChild(
 
-            createBgImageActionButton("remove", "Remove sticker", "Remove", false),
+            createBgImageActionButton("remove", tr("ui.remove_sticker"), tr("ui.remove"), false),
 
           );
 
@@ -8756,7 +9096,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           var opacityLabel = document.createElement("label");
 
-          opacityLabel.textContent = "Opacity";
+          i18n.setText(opacityLabel, "common.opacity");
 
           var baseOpacity =
 
@@ -8877,7 +9217,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         heading.id = headingId;
 
-        heading.textContent = group.name || "Stickers";
+        heading.textContent = group.name || tr("topTools.stickers");
 
         section.setAttribute("aria-labelledby", headingId);
 
@@ -8915,7 +9255,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         button.setAttribute("data-sticker-id", entry.id);
 
-        button.setAttribute("aria-label", tr("stickers.addNamed", { name: entry.name }));
+        i18n.setAttribute(button, "aria-label", "stickers.addNamed", { name: entry.name });
 
         button.title = entry.name;
 
@@ -8925,7 +9265,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         srLabel.className = "sr-only";
 
-        srLabel.textContent = tr("stickers.addNamedShort", { name: entry.name });
+        i18n.setText(srLabel, "stickers.addNamedShort", { name: entry.name });
 
         button.appendChild(srLabel);
 
@@ -8936,7 +9276,9 @@ window.SoapyPanels = window.SoapyPanels || {};
       var stickerPreviewObserver = null;
 
       function observeStickerPreview(targetEl, entry) {
-        if (!targetEl || !entry || !entry.src) return;
+        if (!targetEl || !entry) return;
+        if (entry.loadErrorCode) { setStickerPreview(targetEl, entry); return; }
+        if (!entry.src) return;
         targetEl.dataset.stickerPreviewPending = "true";
         targetEl._soapyStickerPreviewEntry = entry;
 
@@ -8972,9 +9314,16 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function setStickerPreview(targetEl, entry) {
 
-        if (!targetEl || !entry || !entry.src) return;
+        if (!targetEl || !entry) return;
+        if (entry.loadErrorCode || entry.gifDecodeError) {
+          targetEl.textContent = "GIF !";
+          targetEl.title = gifErrorText({ code: entry.gifDecodeErrorCode || entry.loadErrorCode });
+          return;
+        }
+        if (!entry.src) return;
 
-        targetEl.style.backgroundImage = formatCssUrl(entry.src);
+        gifMedia.setPreview(targetEl, entry.src, { gif: entry.mediaKind === "gif", signal: guardedMediaController.signal })
+          .catch(function (error) { targetEl.title = gifErrorText(error); });
 
         targetEl.style.backgroundSize = "contain";
 
@@ -9014,7 +9363,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         var entry = stickerEntryMap[stickerId];
 
-        if (!entry || !entry.src) return;
+        if (!entry) return;
+        if (entry.loadErrorCode) { reportGifImportError(entry.name, { code: entry.loadErrorCode }); return; }
+        if (!entry.src) return;
 
         ensureStickerSectionExpanded({ animate: true });
 
@@ -9024,11 +9375,12 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         var img = new Image();
 
-        pendingStickerImages.push(img);
+        var pendingStickerImage = img;
+        pendingStickerImages.push(pendingStickerImage);
 
         function releasePendingStickerImage() {
 
-          var index = pendingStickerImages.indexOf(img);
+          var index = pendingStickerImages.indexOf(pendingStickerImage);
 
           if (index >= 0) pendingStickerImages.splice(index, 1);
 
@@ -9111,7 +9463,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             initializeGifEntry(canvasStickerEntry, { src: entry.src });
           }
 
-          if (statusEl) statusEl.textContent = "Added sticker: " + entry.name;
+          if (statusEl) i18n.setText(statusEl, "ui.added_sticker_value0", { value0: entry.name });
 
           refreshBackgroundImageList();
 
@@ -9133,27 +9485,10 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         };
 
-        img.src = entry.src;
-
-        if (typeof img.decode === "function") {
-
-          img.decode().then(
-
-            function () {
-
-              if (!stickerImageSettled) img.onload();
-
-            },
-
-            function () {
-
-              if (!stickerImageSettled) img.onerror();
-
-            },
-
-          );
-
-        }
+        loadGuardedMediaImage(img, entry.src, function (image) { img = image; }, {
+          gif: entry.mediaKind === "gif", name: entry.name,
+          cancel: function () { releasePendingStickerImage(); if (sourceEl) sourceEl.disabled = false; },
+        });
 
       }
 
@@ -9390,7 +9725,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           styleCodeError.style.display = "none";
           return;
         }
-        styleCodeError.textContent = message;
+        i18n.setText(styleCodeError, message);
         styleCodeError.style.color = isError
           ? "var(--text-warning, #e11d48)"
           : "var(--accent, #3b82f6)";
@@ -9434,18 +9769,18 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function parseStyleCode(raw) {
         var trimmed = raw ? raw.trim() : "";
-        if (!trimmed) return { error: "Paste a style code first." };
+        if (!trimmed) return { error: "ui.paste_a_style_code_first" };
         var json = null;
         if (trimmed.indexOf("SPSTYLE:") === 0) {
           var parts = trimmed.split(":");
-          if (parts.length < 3) return { error: "That code is incomplete." };
-          if (parts[1] !== "1") return { error: "That code version is not supported." };
+          if (parts.length < 3) return { error: "ui.that_code_is_incomplete" };
+          if (parts[1] !== "1") return { error: "ui.that_code_version_is_not_supported" };
           var payload = parts.slice(2).join(":");
           payload = payload.replace(/\s+/g, "");
           try {
             json = decodeBase64Utf8(payload);
           } catch (_e) {
-            return { error: "That code is not valid." };
+            return { error: "ui.that_code_is_not_valid" };
           }
         } else {
           json = trimmed;
@@ -9454,14 +9789,14 @@ window.SoapyPanels = window.SoapyPanels || {};
         try {
           data = JSON.parse(json);
         } catch (_e) {
-          return { error: "That code is not valid." };
+          return { error: "ui.that_code_is_not_valid" };
         }
-        if (!data || typeof data !== "object") return { error: "That code is not valid." };
+        if (!data || typeof data !== "object") return { error: "ui.that_code_is_not_valid" };
         if (data.type !== "sp-style" || data.v !== 1) {
-          return { error: "That code is not a style export." };
+          return { error: "ui.that_code_is_not_a_style_export" };
         }
         var bubble = sanitizeImportedStyleBubble(data.bubble);
-        if (!bubble) return { error: tr("styleCode.missingData") };
+        if (!bubble) return { error: "styleCode.missingData" };
         var name = typeof data.name === "string" ? data.name : "";
         return { name: name, bubble: bubble };
       }
@@ -9471,10 +9806,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         styleCodeMode = mode === "import" ? "import" : "export";
         setStyleCodeMessage("", false);
         if (styleCodeHelp) {
-          styleCodeHelp.textContent =
-            styleCodeMode === "import"
-              ? tr("styleCode.importHelp")
-              : tr("styleCode.exportHelp");
+          i18n.bind(styleCodeHelp, "textContent", function () { return styleCodeMode === "import" ? tr("styleCode.importHelp") : tr("styleCode.exportHelp"); });
         }
         if (styleCodeText) {
           styleCodeText.readOnly = styleCodeMode === "export";
@@ -9483,8 +9815,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
         if (styleCodeCopyButton) styleCodeCopyButton.hidden = styleCodeMode !== "export";
         if (styleCodeApplyButton) {
-          styleCodeApplyButton.textContent =
-            styleCodeMode === "import" ? tr("styleCode.import") : tr("styleCode.done");
+          i18n.bind(styleCodeApplyButton, "textContent", function () { return styleCodeMode === "import" ? tr("styleCode.import") : tr("styleCode.done"); });
         }
         setStyleCodeOverlayVisible(true);
       }
@@ -9502,17 +9833,17 @@ window.SoapyPanels = window.SoapyPanels || {};
             styleCodeText.focus();
             styleCodeText.select();
             var ok = document.execCommand("copy");
-            if (ok) setStyleCodeMessage(tr("styleCode.copied"), false);
-            else setStyleCodeMessage(tr("styleCode.copyFailed"), true);
+            if (ok) setStyleCodeMessage("styleCode.copied", false);
+            else setStyleCodeMessage("styleCode.copyFailed", true);
           } catch (_e) {
-            setStyleCodeMessage(tr("styleCode.copyFailed"), true);
+            setStyleCodeMessage("styleCode.copyFailed", true);
           }
         };
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard
             .writeText(value)
             .then(function () {
-              setStyleCodeMessage(tr("styleCode.copied"), false);
+              setStyleCodeMessage("styleCode.copied", false);
             })
             .catch(function () {
               fallbackCopy();
@@ -11021,11 +11352,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (textAdvancedPagerLabel) {
 
-          textAdvancedPagerLabel.textContent = advancedVisible
-
-            ? "Advanced tools"
-
-            : "Core controls";
+          i18n.bind(textAdvancedPagerLabel, "textContent", function () { return advancedVisible ? tr("ui.advanced_tools") : tr("common.coreControls"); });
 
         }
 
@@ -11161,11 +11488,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (appearanceAdvancedPagerLabel) {
 
-          appearanceAdvancedPagerLabel.textContent = advancedVisible
-
-            ? "Advanced tools"
-
-            : "Core controls";
+          i18n.bind(appearanceAdvancedPagerLabel, "textContent", function () { return advancedVisible ? tr("ui.advanced_tools") : tr("common.coreControls"); });
 
         }
 
@@ -11269,11 +11592,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (tailAdvancedPagerLabel) {
 
-          tailAdvancedPagerLabel.textContent = advancedVisible
-
-            ? "Advanced tools"
-
-            : "Core controls";
+          i18n.bind(tailAdvancedPagerLabel, "textContent", function () { return advancedVisible ? tr("ui.advanced_tools") : tr("common.coreControls"); });
 
         }
 
@@ -15817,6 +16136,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         ];
 
+        if (b.type === "arrow") pts = pts.concat(arrowGeometry.worldHull(b));
         var minX = pts[0].x,
 
           minY = pts[0].y,
@@ -18795,70 +19115,19 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       }
 
+      function canResizeArrow(bubble, width, height) {
+        if (bubble.type !== "arrow" || !bubble.arrowCurve) return true;
+        if (arrowGeometry.resolve(bubble, 0, 0, width, height).validInput) return true;
+        if (arrowCurveEditor) arrowCurveEditor.setLimit();
+        return false;
+      }
+
       function getArrowPoints(bubble, x, y, w, h) {
-
-        var headW = clamp(w * 0.35, w * 0.2, w * 0.5);
-
-        var shaftRatio = clampArrowShaftRatio(
-          bubble && typeof bubble.arrowShaftRatio === "number"
-            ? bubble.arrowShaftRatio
-            : DEFAULT_ARROW_SHAFT_RATIO,
-        );
-
-        var shaftH = h * shaftRatio;
-
-        var inset = (h - shaftH) / 2;
-
-        var left = x;
-
-        var right = x + w;
-
-        var headBase = right - headW;
-
-        var top = y;
-
-        var bottom = y + h;
-
-        var midY = y + h / 2;
-
-        var shaftTop = top + inset;
-
-        var shaftBottom = bottom - inset;
-
-        return [
-
-          { x: left, y: shaftTop },
-
-          { x: headBase, y: shaftTop },
-
-          { x: headBase, y: top },
-
-          { x: right, y: midY },
-
-          { x: headBase, y: bottom },
-
-          { x: headBase, y: shaftBottom },
-
-          { x: left, y: shaftBottom },
-
-        ];
-
+        return arrowGeometry.resolve(bubble, x, y, w, h).points;
       }
 
       function drawArrowPath(c, x, y, w, h, bubble) {
-
-        var pts = getArrowPoints(bubble, x, y, w, h);
-
-        if (!pts || pts.length < 3) return;
-
-        c.beginPath();
-
-        c.moveTo(pts[0].x, pts[0].y);
-
-        for (var i = 1; i < pts.length; i++) c.lineTo(pts[i].x, pts[i].y);
-
-        c.closePath();
-
+        arrowGeometry.trace(c, bubble, x, y, w, h);
       }
 
       function drawTrianglePath(c, x, y, w, h) {
@@ -20735,7 +21004,9 @@ window.SoapyPanels = window.SoapyPanels || {};
         options.forEach(function (option) {
           var node = document.createElement("option");
           node.value = option.value;
-          node.textContent = option.label;
+          var weightKey = "fontWeight." + option.value;
+          if (Object.prototype.hasOwnProperty.call(i18n.getCatalog("en").strings, weightKey)) i18n.setText(node, weightKey);
+          else node.textContent = option.label;
           fontWeightSelect.appendChild(node);
         });
         fontWeightSelect.value = getFontWeightBase(bubble, metadata);
@@ -23260,7 +23531,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         );
 
         if (!isLockedCornerTailBaseActive(bubble)) {
-          handle.title = "Move tail base";
+          i18n.setAttribute(handle, "title", "ui.move_tail_base");
           return;
         }
 
@@ -23269,12 +23540,12 @@ window.SoapyPanels = window.SoapyPanels || {};
         );
 
         if (!cornerName) {
-          handle.title = "Move tail base";
+          i18n.setAttribute(handle, "title", "ui.move_tail_base");
           return;
         }
 
         handle.classList.add("tail-base-corner-active", "tail-base-corner-" + cornerName);
-        handle.title = "Move corner tail base";
+        i18n.setAttribute(handle, "title", "ui.move_corner_tail_base");
 
       }
 
@@ -53925,7 +54196,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             entry.id === selectedBgId
           ) {
 
-            if (isStickerEntry && getBackgroundImageFlipHandleHit(bounds, px, py)) {
+            if (getBackgroundImageFlipHandleHit(bounds, px, py)) {
               return { bgImage: entry, part: "bgImageFlip" };
             }
 
@@ -54625,6 +54896,13 @@ window.SoapyPanels = window.SoapyPanels || {};
         );
       }
 
+      function isBubbleBodyOutsideCanvas(bubble, width, height) {
+        var bounds = bubble.type === "arrow" ? bubbleBounds(bubble) : {
+          l: bubble.x, t: bubble.y, r: bubble.x + bubble.w, b: bubble.y + bubble.h
+        };
+        return bounds.r < 0 || bounds.b < 0 || bounds.l > width || bounds.t > height;
+      }
+
       function isRenderableBubbleHitCandidate(candidate, canvasW, canvasH) {
         if (
           !candidate ||
@@ -54641,10 +54919,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (
           canvasW > 0 &&
           canvasH > 0 &&
-          (candidate.x + candidate.w < 0 ||
-            candidate.y + candidate.h < 0 ||
-            candidate.x > canvasW ||
-            candidate.y > canvasH)
+          isBubbleBodyOutsideCanvas(candidate, canvasW, canvasH)
         ) {
           return false;
         }
@@ -55052,10 +55327,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (
             canvasW > 0 &&
             canvasH > 0 &&
-            (foregroundCandidate.x + foregroundCandidate.w < 0 ||
-              foregroundCandidate.y + foregroundCandidate.h < 0 ||
-              foregroundCandidate.x > canvasW ||
-              foregroundCandidate.y > canvasH)
+            isBubbleBodyOutsideCanvas(foregroundCandidate, canvasW, canvasH)
           ) {
             continue;
           }
@@ -55131,10 +55403,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (
             canvasW > 0 &&
             canvasH > 0 &&
-            (candidate.x + candidate.w < 0 ||
-              candidate.y + candidate.h < 0 ||
-              candidate.x > canvasW ||
-              candidate.y > canvasH)
+            isBubbleBodyOutsideCanvas(candidate, canvasW, canvasH)
           ) {
             continue;
           }
@@ -55202,6 +55471,10 @@ window.SoapyPanels = window.SoapyPanels || {};
       function isPointerNearBubbleHitBounds(bubble, px, py, pad) {
         if (!bubble) return false;
         var hitPad = typeof pad === "number" && isFinite(pad) ? pad : 0;
+        if (bubble.type === "arrow") {
+          var arrowBounds = bubbleBounds(bubble);
+          return px >= arrowBounds.l - hitPad && px <= arrowBounds.r + hitPad && py >= arrowBounds.t - hitPad && py <= arrowBounds.b + hitPad;
+        }
         if (isExtraTailBubble(bubble)) {
           var touchBounds = getExtraTailTouchBounds(bubble);
           if (touchBounds) {
@@ -55392,7 +55665,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         }
 
-        if (hit.part === "bgImageFlip" && bounds && isStickerBackground(selectedImage)) {
+        if (hit.part === "bgImageFlip" && bounds) {
 
           if (selectedImage.flipX === true) {
 
@@ -55408,9 +55681,14 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           draw();
 
-          refreshStickerLayerList();
+          if (isStickerBackground(selectedImage)) refreshStickerLayerList();
+          else refreshBackgroundImageList();
 
-          if (statusEl) statusEl.textContent = selectedImage.flipX === true ? "Flipped sticker" : "Unflipped sticker";
+          var flippedMediaLabel = isStickerBackground(selectedImage)
+            ? tr("ui.mediaSticker")
+            : isVideoBackground(selectedImage) ? tr("ui.mediaVideo") : tr("ui.mediaImage");
+          if (statusEl) statusEl.textContent =
+            tr(selectedImage.flipX === true ? "ui.flippedMedia" : "ui.unflippedMedia", { media: flippedMediaLabel });
 
           commitHistory();
 
@@ -56676,6 +56954,21 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       canvas.addEventListener("pointerdown", function (e) {
 
+        if (activeCanvasColorSampler) {
+          if (e.button === 2) {
+            cancelCanvasColorSampling(true);
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+          if (e.button === 0) {
+            sampleCanvasColor(e);
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+        }
+
         if (e.button !== 0) return;
 
         focusCanvasWithoutScroll();
@@ -57031,6 +57324,7 @@ window.SoapyPanels = window.SoapyPanels || {};
               targetId: moveBubble.id,
               dragCacheReady: false,
             };
+            beginBubbleAlignment(moveBubble, moveMembers, e, function (event) { handleCanvasDragMove(event); });
             primeDragPrevRect(moveBubble);
 
             state.activePointer = e.pointerId;
@@ -57244,6 +57538,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       });
 
       function endPointer(e) {
+        clearBubbleAlignment(e.pointerId);
 
 
 
@@ -61845,6 +62140,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       canvas.addEventListener("pointerup", endPointer);
 
       canvas.addEventListener("pointercancel", endPointer);
+      canvas.addEventListener("lostpointercapture", endPointer);
 
       // Pan drags can fire pointermove at very high rates (especially on high-polling mice).
       // Batch scroll/transform updates to rAF so pan remains smooth even with large DOM layers.
@@ -62199,6 +62495,8 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           var moveDx = p.x - s.px;
           var moveDy = p.y - s.py;
+          var alignedMove = resolveBubbleAlignment(moveDx, moveDy, e);
+          moveDx = alignedMove.dx; moveDy = alignedMove.dy;
           if (!d.dragCacheReady) {
             d.dragCacheReady = true;
             if (
@@ -62298,6 +62596,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           }
 
+          if (!canResizeArrow(b, Math.max(40, w), Math.max(40, h))) return;
           b.w = w;
 
           b.h = h;
@@ -62659,7 +62958,19 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       });
 
-      canvas.addEventListener("pointerleave", function () {
+      canvas.addEventListener("pointerleave", function (event) {
+
+        if (activeCanvasColorSampler) {
+          // DOM overlays can change the hit target while the pointer stays on the artwork.
+          var viewport = scroller.getBoundingClientRect();
+          if (!toCanvasPoint(event).inside || event.clientX < viewport.left ||
+              event.clientX >= viewport.right || event.clientY < viewport.top ||
+              event.clientY >= viewport.bottom) {
+            suppressCanvasSamplerExitClick = true;
+            cancelCanvasColorSampling(true);
+          }
+          return;
+        }
 
         if (state.activePointer !== null) return;
 
@@ -62706,6 +63017,8 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function handleKeydown(e) {
+        if (activeCanvasColorSampler) return;
+        if (gradientOverlay && !gradientOverlay.hidden) return;
 
         if (projectSafetyDialogState && projectSafetyDialogState.open) return;
 
@@ -62907,6 +63220,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function handleShortcut(e) {
+        if (activeCanvasColorSampler) return;
 
         if (projectSafetyDialogState && projectSafetyDialogState.open) return;
 
@@ -63177,7 +63491,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             placeholder.disabled = true;
             placeholder.hidden = true;
             placeholder.selected = true;
-            placeholder.textContent = tr("savedStyles.none");
+            i18n.setText(placeholder, "savedStyles.none");
             selectEl.appendChild(placeholder);
             selectEl.disabled = true;
           });
@@ -63234,7 +63548,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           codePlaceholder.disabled = true;
           codePlaceholder.hidden = true;
           codePlaceholder.selected = true;
-          codePlaceholder.textContent = tr("savedStyles.select");
+          i18n.setText(codePlaceholder, "savedStyles.select");
           savedStylesCodeSelect.insertBefore(codePlaceholder, savedStylesCodeSelect.firstChild);
           if (previousCodeValue && availableIds[previousCodeValue]) {
             savedStylesCodeSelect.value = previousCodeValue;
@@ -64893,7 +65207,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "fill",
 
-          title: "Bubble Fill Gradient",
+          get title() { return tr("gradient.title.propFill"); },
 
           inputId: "propFill",
 
@@ -64915,7 +65229,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "textFill",
 
-          title: "Text Fill Gradient",
+          get title() { return tr("gradient.title.propTextFill"); },
 
           inputId: "propTextFill",
 
@@ -64935,7 +65249,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "stroke",
 
-          title: "Bubble Outline Gradient",
+          get title() { return tr("gradient.title.propStroke"); },
 
           inputId: "propStroke",
 
@@ -64947,7 +65261,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "textStroke",
 
-          title: "Text Outline Gradient",
+          get title() { return tr("gradient.title.propTextStroke"); },
 
           inputId: "propTextStroke",
 
@@ -64967,7 +65281,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "textShadowColor",
 
-          title: "Text Shadow Gradient",
+          get title() { return tr("gradient.title.propTextShadowColor"); },
 
           inputId: "propTextShadowColor",
 
@@ -64989,7 +65303,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "textHighlight",
 
-          title: "Text Highlight Gradient",
+          get title() { return tr("gradient.title.propTextHighlight"); },
 
           inputId: "propTextHighlight",
 
@@ -65011,7 +65325,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "bubbleShadowColor",
 
-          title: "Bubble Shadow Gradient",
+          get title() { return tr("gradient.title.propBubbleShadowColor"); },
 
           inputId: "propBubbleShadowColor",
 
@@ -65033,7 +65347,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "bubbleInnerShadowColor",
 
-          title: "Inner Shadow Gradient",
+          get title() { return tr("gradient.title.propBubbleInnerShadowColor"); },
 
           inputId: "propBubbleInnerShadowColor",
 
@@ -65055,7 +65369,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "bubbleTailShadowColor",
 
-          title: "Tail Shadow Gradient",
+          get title() { return tr("gradient.title.propBubbleTailShadowColor"); },
 
           inputId: "propBubbleTailShadowColor",
 
@@ -65077,7 +65391,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           colorKey: "color",
 
-          title: "Canvas Background Gradient",
+          get title() { return tr("gradient.title.bgColor"); },
 
           inputId: "bgColor",
 
@@ -65090,6 +65404,287 @@ window.SoapyPanels = window.SoapyPanels || {};
       var gradientDialog =
 
         gradientOverlay && gradientOverlay.querySelector(".gradient-dialog");
+
+      function setCanvasColorSamplerButtonState(activeInput) {
+        var buttons = document.querySelectorAll(".canvas-color-sampler-button");
+        for (var i = 0; i < buttons.length; i++) {
+          var button = buttons[i];
+          var inputId = button.getAttribute("data-canvas-sampler-for");
+          var input = inputId ? document.getElementById(inputId) : null;
+          var isActive = !!activeInput && input === activeInput;
+          var shouldDisable = !input || input.matches(":disabled");
+          button.classList.toggle("is-active", isActive);
+          button.setAttribute("aria-pressed", isActive ? "true" : "false");
+          if (button.disabled !== shouldDisable) button.disabled = shouldDisable;
+        }
+      }
+
+      function cancelCanvasColorSampling(restoreFocus, sampledColor, sampleError) {
+        var active = activeCanvasColorSampler;
+        if (!active) return;
+        activeCanvasColorSampler = null;
+        canvasColorMagnifier.clear();
+        canvasColorSamplingSurface.width = canvasColorSamplingSurface.height = 1;
+        if (active.overlay) active.overlay.classList.remove("gradient-canvas-sampling");
+        document.body.classList.remove("gradient-canvas-sampling");
+        setCanvasColorSamplerButtonState(null);
+        if (active.onComplete) { active.onComplete(sampledColor || null, sampleError || null); return; }
+        if (!restoreFocus) return;
+        var target = active.button && active.button.isConnected
+          ? active.button
+          : active.overlay === gradientOverlay && gradientDialog
+            ? gradientDialog
+            : null;
+        if (!activeCanvasColorSampler && target && typeof target.focus === "function") target.focus({ preventScroll: true });
+      }
+
+      function beginCanvasColorSampling(input, button, onComplete) {
+        if (!input || input.type !== "color" || !input.isConnected || input.matches(":disabled") || !colorSamplerUtils || (!onComplete && (!gradientOverlay || !gradientOverlay.contains(input) || gradientOverlay.hidden))) return;
+        if (activeCanvasColorSampler && activeCanvasColorSampler.input === input) {
+          cancelCanvasColorSampling(true);
+          return;
+        }
+        cancelCanvasColorSampling(false);
+        var overlay = input.closest ? input.closest(".gradient-overlay") : null;
+        suppressCanvasSamplerExitClick = false;
+        activeCanvasColorSampler = { input: input, button: button || null, overlay: overlay, onComplete: onComplete || null };
+        if (overlay) overlay.classList.add("gradient-canvas-sampling");
+        document.body.classList.add("gradient-canvas-sampling");
+        setCanvasColorSamplerButtonState(input);
+        if (canvas && typeof canvas.focus === "function") {
+          try {
+            canvas.focus({ preventScroll: true });
+          } catch (_error) {
+            try {
+              canvas.focus();
+            } catch (_focusError) { }
+          }
+        }
+      }
+
+      function createCanvasColorSamplerButton(input) {
+        if (!input || input.type !== "color" || input.getAttribute("data-canvas-sampler-installed") === "true") return null;
+        if (!input.id) {
+          canvasColorSamplerId += 1;
+          input.id = "canvas-color-" + canvasColorSamplerId;
+        }
+        input.setAttribute("data-canvas-sampler-installed", "true");
+        var button = document.createElement("button");
+        button.type = "button";
+        button.className = "canvas-color-sampler-button gradient-canvas-sampler-button";
+        button.setAttribute("data-canvas-sampler-for", input.id);
+        i18n.setAttribute(button, "aria-label", "colorSampler.pick");
+        i18n.setAttribute(button, "title", "colorSampler.pick");
+        button.setAttribute("data-i18n-aria-label", "colorSampler.pick");
+        button.setAttribute("data-i18n-title", "colorSampler.pick");
+        button.setAttribute("aria-pressed", "false");
+        button.innerHTML =
+          '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+          '<path d="M14.5 5.5l4 4"></path>' +
+          '<path d="M13.5 6.5l4 4-7.8 7.8-4.2.2.2-4.2z"></path>' +
+          '<path d="M5.5 18.5l-2 2"></path>' +
+          '<path d="M9.7 14.3l-3.5-3.5"></path>' +
+          '</svg>';
+        button.addEventListener("pointerdown", function (event) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          if (event.button === 0) beginCanvasColorSampling(input, button);
+        });
+        button.addEventListener("keydown", function (event) {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          if (!event.repeat) beginCanvasColorSampling(input, button);
+        });
+        button.addEventListener("click", function (event) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          // Assistive technology invokes buttons with a click without a pointer gesture.
+          if (event.detail === 0) beginCanvasColorSampling(input, button);
+        });
+        return button;
+      }
+
+      function installCanvasColorSamplerControl(input, container) {
+        if (!input || input.type !== "color" || input.parentElement === null) return null;
+        var button = createCanvasColorSamplerButton(input);
+        if (!button) return null;
+        if (container) {
+          container.appendChild(button);
+        } else {
+          var footerPicker = input.closest && input.closest(".footer-custom-color-picker");
+          var anchor = footerPicker || input;
+          anchor.parentElement.insertBefore(button, anchor.nextSibling);
+        }
+        setCanvasColorSamplerButtonState(activeCanvasColorSampler && activeCanvasColorSampler.input);
+        return button;
+      }
+
+      function installCanvasColorSamplerControls(root) {
+        var scope = root;
+        if (!scope) return;
+        var inputs = scope.querySelectorAll ? scope.querySelectorAll('input[type="color"]') : [];
+        for (var i = 0; i < inputs.length; i++) installCanvasColorSamplerControl(inputs[i]);
+      }
+
+      function syncCanvasColorSamplerAvailability() {
+        installCanvasColorSamplerControls(gradientOverlay);
+        if (activeCanvasColorSampler && (!activeCanvasColorSampler.input.isConnected ||
+            activeCanvasColorSampler.input.matches(":disabled"))) cancelCanvasColorSampling(true);
+        setCanvasColorSamplerButtonState(activeCanvasColorSampler && activeCanvasColorSampler.input);
+      }
+
+      function renderVisibleCanvasSamplingSurface() {
+        if (!canvas || !state || !state.bg || !(canvas.width > 0) || !(canvas.height > 0)) return null;
+        renderCompositeToCanvas({
+          outputCanvas: canvasColorSamplingSurface,
+          renderScale: getRenderScaleValue(),
+          useDisplaySource: true,
+        });
+        lastCanvasSamplingSize = { width: canvasColorSamplingSurface.width, height: canvasColorSamplingSurface.height };
+        canvasColorSamplingContext = canvasColorSamplingSurface.getContext("2d", { willReadFrequently: true });
+        return canvasColorSamplingContext;
+      }
+
+      // Theme backdrops use solid colors or a single radial/linear CSS gradient.
+      // Paint just the clicked pixel; never allocate a viewport-sized CSS snapshot.
+      function paintCanvasSamplingBackdrop(surface, event, ancestors) {
+        surface.globalCompositeOperation = "copy";
+        surface.fillStyle = "#ffffff";
+        surface.fillRect(0, 0, 1, 1);
+        surface.globalCompositeOperation = "source-over";
+        ancestors.forEach(function (record) {
+          var style = record.style;
+          surface.fillStyle = style.backgroundColor;
+          surface.fillRect(0, 0, 1, 1);
+          var css = style.backgroundImage;
+          var stops = Array.from(css.matchAll(/(rgba?\([^)]+\))(?:\s+([\d.]+)%)?/g));
+          if (stops.length < 2) return;
+          var rect = record.rect;
+          var x = rect.left + record.clientLeft - event.clientX;
+          var y = rect.top + record.clientTop - event.clientY;
+          var w = record.width, h = record.height;
+          var radial = css.match(/^radial-gradient\(circle at ([\d.]+)% ([\d.]+)%/);
+          var linear = css.match(/^linear-gradient\(([\d.]+)deg/);
+          var gradient;
+          if (radial) {
+            var cx = w * Number(radial[1]) / 100;
+            var cy = h * Number(radial[2]) / 100;
+            var radius = Math.hypot(Math.max(cx, w - cx), Math.max(cy, h - cy));
+            gradient = surface.createRadialGradient(x + cx, y + cy, 0, x + cx, y + cy, radius);
+          } else if (linear) {
+            var angle = Number(linear[1]) * Math.PI / 180;
+            var dx = Math.sin(angle), dy = -Math.cos(angle);
+            var length = Math.abs(w * dx) + Math.abs(h * dy);
+            gradient = surface.createLinearGradient(x + w / 2 - dx * length / 2,
+              y + h / 2 - dy * length / 2, x + w / 2 + dx * length / 2,
+              y + h / 2 + dy * length / 2);
+          }
+          if (!gradient) return;
+          stops.forEach(function (stop, index) {
+            gradient.addColorStop(stop[2] == null ? index / (stops.length - 1) : Number(stop[2]) / 100, stop[1]);
+          });
+          surface.fillStyle = gradient;
+          surface.fillRect(0, 0, 1, 1);
+        });
+      }
+
+      function readCanvasSample(event, withGrid) {
+        var point = toCanvasPoint(event);
+        if (!point.inside) return null;
+        var width = Number(state.bg.w), height = Number(state.bg.h);
+        var surface = renderVisibleCanvasSamplingSurface();
+        var sw = canvasColorSamplingSurface.width, sh = canvasColorSamplingSurface.height;
+        var pixel = surface && colorSamplerUtils.canvasPointToScaledPixel(point, width, height, sw, sh);
+        if (!pixel) return null;
+        var radius = withGrid ? 5 : 0;
+        var x0 = Math.max(0, pixel.x - radius), y0 = Math.max(0, pixel.y - radius);
+        var rw = Math.min(sw - 1, pixel.x + radius) - x0 + 1;
+        var rh = Math.min(sh - 1, pixel.y + radius) - y0 + 1;
+        var source = surface.getImageData(x0, y0, rw, rh).data;
+        var checkerStyle = getComputedStyle(canvasChecker, "::before");
+        var checkerSize = parseFloat(checkerStyle.backgroundSize) || 32;
+        var rect = canvas.getBoundingClientRect();
+        var ancestors = [];
+        for (var node = canvas.parentElement; node; node = node.parentElement) {
+          ancestors.unshift({ style: getComputedStyle(node), rect: node.getBoundingClientRect(),
+            width: node.clientWidth, height: node.clientHeight, clientLeft: node.clientLeft, clientTop: node.clientTop });
+        }
+        var count = withGrid ? 11 : 1;
+        var pixels = new Uint8ClampedArray(count * count * 4);
+        for (var gy = 0; gy < count; gy++) {
+          for (var gx = 0; gx < count; gx++) {
+            var px = pixel.x + gx - radius, py = pixel.y + gy - radius;
+            var out = (gy * count + gx) * 4;
+            pixels.set([160, 160, 160, 255], out); // Non-sampleable edge padding.
+            if (px < 0 || py < 0 || px >= sw || py >= sh) continue;
+            var offset = ((py - y0) * rw + px - x0) * 4;
+            var rgba = source.subarray(offset, offset + 4);
+            var rgb = rgba;
+            if (rgba[3] < 255) {
+              var logicalX = (px + 0.5) * width / sw, logicalY = (py + 0.5) * height / sh;
+              var dark = (Math.floor(logicalX / (checkerSize / 2)) + Math.floor(logicalY / (checkerSize / 2))) % 2 !== 0;
+              var backdropColor = checkerStyle.getPropertyValue(dark ? "--canvas-checker-dark" : "--canvas-checker-light").trim();
+              var backdrop = canvasSamplingBackdropContext;
+              backdrop.globalAlpha = 1;
+              paintCanvasSamplingBackdrop(backdrop, {
+                clientX: rect.left + (px + 0.5) * rect.width / sw,
+                clientY: rect.top + (py + 0.5) * rect.height / sh,
+              }, ancestors);
+              backdrop.globalAlpha = parseFloat(checkerStyle.opacity) || 0;
+              backdrop.fillStyle = backdropColor || "#ffffff";
+              backdrop.fillRect(0, 0, 1, 1);
+              rgb = colorSamplerUtils.compositeRgba(rgba, backdrop.getImageData(0, 0, 1, 1).data);
+            }
+            pixels.set([rgb[0], rgb[1], rgb[2], 255], out);
+          }
+        }
+        var center = (radius * count + radius) * 4;
+        return { color: colorSamplerUtils.rgbaToHex(pixels.subarray(center, center + 4)), pixels: pixels };
+      }
+
+      function sampleCanvasColor(event) {
+        var active = activeCanvasColorSampler;
+        if (!active || !colorSamplerUtils) return false;
+        if (!active.input.isConnected || active.input.matches(":disabled")) {
+          cancelCanvasColorSampling(true);
+          return false;
+        }
+        try {
+          var sample = readCanvasSample(event, false);
+          if (!sample) { cancelCanvasColorSampling(true); return false; }
+          var input = active.input;
+          if (active.onComplete) { cancelCanvasColorSampling(true, sample.color); return true; }
+          input.value = sample.color;
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+          cancelCanvasColorSampling(true);
+          return true;
+        } catch (error) {
+          console.warn("Unable to sample canvas color", error);
+          cancelCanvasColorSampling(true, null, error);
+          return false;
+        }
+      }
+
+      var linuxColorPicker = window.SoapyPanels.linuxColorPicker.install({
+        translate: tr,
+        sample: function (input, complete) { beginCanvasColorSampling(input, null, complete); },
+        cancelSample: function () { cancelCanvasColorSampling(false); },
+        beginEdit: function (input) {
+          if (input.closest(".gradient-overlay, .image-effects-panel")) return;
+          historyStack.flushPending();
+          historyStack.commit(takeHistorySnapshot);
+          activeColorEdit = { generation: projectLifecycle.identity().generation };
+        },
+        endEdit: function (options) {
+          var edit = activeColorEdit;
+          activeColorEdit = null;
+          if (edit && !options.discardPending && edit.generation === projectLifecycle.identity().generation) {
+            commitHistory();
+          }
+        },
+      });
 
       var gradientPreview =
 
@@ -65140,6 +65735,16 @@ window.SoapyPanels = window.SoapyPanels || {};
       var gradientRadialContainer =
 
         gradientOverlay && gradientOverlay.querySelector("[data-gradient-radial]");
+
+      installCanvasColorSamplerControls(gradientOverlay);
+      if (typeof MutationObserver === "function" && document.body) {
+        new MutationObserver(syncCanvasColorSamplerAvailability).observe(gradientOverlay, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ["disabled"],
+        });
+      }
 
       var gradientModeButtonsArray =
 
@@ -65221,7 +65826,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             if (applyButton) applyButton.disabled = true;
 
-            statusEl.textContent = "There is no text available to highlight.";
+            i18n.setText(statusEl, "ui.there_is_no_text_available_to_highlight");
 
             return;
 
@@ -65245,9 +65850,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             if (applyButton) applyButton.disabled = false;
 
-            statusEl.textContent =
-
-              "Highlighting " + length + " character" + (length === 1 ? "" : "s") + ".";
+            i18n.setText(statusEl, "ui.highlightingCharacters", { count: length });
 
           } else {
 
@@ -65257,7 +65860,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             if (applyButton) applyButton.disabled = true;
 
-            statusEl.textContent = "Select text to set the highlight range.";
+            i18n.setText(statusEl, "ui.select_text_to_set_the_highlight_range");
 
           }
 
@@ -66016,6 +66619,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
 
         var isDouble = normalized === "double";
+        if (gradientOverlay) gradientOverlay.querySelector("[data-gradient-stop-section]").hidden = isDouble;
 
         if (gradientAngleContainer) {
 
@@ -66108,6 +66712,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
 
         updateDoubleSplitDisplay();
+
+        setCanvasColorSamplerButtonState(activeCanvasColorSampler && activeCanvasColorSampler.input);
 
         scheduleGradientPreview();
 
@@ -66391,41 +66997,30 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           }
 
-          if (previewBubble.tail) {
-
-            previewBubble.tail.suppressStroke = true;
-            previewBubble.tail.baseStroke = false;
-
-          }
-
-          // Strip outlines entirely for the preview so strokes never render.
-          previewBubble.strokeW = 0;
-          previewBubble.strokeA = 0;
-          previewBubble.strokeGradient = null;
-          previewBubble.strokeGap = 0;
-          previewBubble.strokeStyle = "solid";
-
           ensureTailLocal(previewBubble);
 
           ensureTextStyles(previewBubble);
 
-          scale = Math.min(
-
-            availableW / previewBubble.w,
-
-            availableH / previewBubble.h,
-
-          );
-
+          var visualBounds = bubbleBounds(previewBubble);
+          var tailBounds = getExtraTailTouchBounds(previewBubble);
+          if (tailBounds) {
+            visualBounds.l = Math.min(visualBounds.l, tailBounds.l);
+            visualBounds.t = Math.min(visualBounds.t, tailBounds.t);
+            visualBounds.r = Math.max(visualBounds.r, tailBounds.r);
+            visualBounds.b = Math.max(visualBounds.b, tailBounds.b);
+          }
+          var visualPad = Math.max(8, previewBubble.strokeW || 0,
+            (previewBubble.bubbleShadowBlur || 0) + Math.abs(previewBubble.bubbleShadowDistance || 0));
+          visualBounds.l -= visualPad;
+          visualBounds.t -= visualPad;
+          visualBounds.r += visualPad;
+          visualBounds.b += visualPad;
+          scale = Math.min(availableW / (visualBounds.r - visualBounds.l), availableH / (visualBounds.b - visualBounds.t));
           if (!isFinite(scale) || scale <= 0) scale = 1;
-
           scaledW = previewBubble.w * scale;
-
           scaledH = previewBubble.h * scale;
-
-          offsetX = (w - scaledW) / 2;
-
-          offsetY = (h - scaledH) / 2;
+          offsetX = (w - (visualBounds.r - visualBounds.l) * scale) / 2 + (previewBubble.x - visualBounds.l) * scale;
+          offsetY = (h - (visualBounds.b - visualBounds.t) * scale) / 2 + (previewBubble.y - visualBounds.t) * scale;
 
           ctx.save();
 
@@ -66617,15 +67212,21 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           ctx.stroke();
 
-          ctx.fillStyle = "rgba(59, 130, 246, 0.2)";
+          ctx.fillStyle = "#3b82f6";
 
           ctx.beginPath();
 
           ctx.arc(cx, cy, gradientPreviewHandles.center.r, 0, Math.PI * 2);
 
           ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2 * dpr;
+          ctx.shadowColor = "#000000";
+          ctx.shadowBlur = 2 * dpr;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
 
-          ctx.fillStyle = "rgba(59, 130, 246, 0.4)";
+          ctx.fillStyle = gradientData && gradientData.stops.length ? gradientData.stops[gradientData.stops.length - 1].color : "#3b82f6";
 
           ctx.beginPath();
 
@@ -66644,6 +67245,12 @@ window.SoapyPanels = window.SoapyPanels || {};
           );
 
           ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2 * dpr;
+          ctx.shadowColor = "#000000";
+          ctx.shadowBlur = 2 * dpr;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
 
           ctx.restore();
 
@@ -66726,7 +67333,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           ctx.setLineDash([]);
 
-          ctx.fillStyle = "rgba(59, 130, 246, 0.2)";
+          ctx.fillStyle = "#3b82f6";
 
           ctx.beginPath();
 
@@ -66745,8 +67352,14 @@ window.SoapyPanels = window.SoapyPanels || {};
           );
 
           ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2 * dpr;
+          ctx.shadowColor = "#000000";
+          ctx.shadowBlur = 2 * dpr;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
 
-          ctx.fillStyle = "rgba(59, 130, 246, 0.4)";
+          ctx.fillStyle = gradientData && gradientData.stops.length ? gradientData.stops[gradientData.stops.length - 1].color : "#3b82f6";
 
           ctx.beginPath();
 
@@ -66765,8 +67378,14 @@ window.SoapyPanels = window.SoapyPanels || {};
           );
 
           ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2 * dpr;
+          ctx.shadowColor = "#000000";
+          ctx.shadowBlur = 2 * dpr;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
 
-          ctx.fillStyle = "rgba(59, 130, 246, 0.25)";
+          ctx.fillStyle = gradientData && gradientData.stops.length ? gradientData.stops[0].color : "#3b82f6";
 
           ctx.beginPath();
 
@@ -66785,6 +67404,12 @@ window.SoapyPanels = window.SoapyPanels || {};
           );
 
           ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2 * dpr;
+          ctx.shadowColor = "#000000";
+          ctx.shadowBlur = 2 * dpr;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
 
           ctx.restore();
 
@@ -66792,277 +67417,171 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       }
 
-      function updateGradientPreviewBackground(gradientData, fallbackColor) {
-
-        if (!gradientPreview) return;
-
-        var baseColor =
-
-          normalizeHexColor(
-
-            fallbackColor,
-
-            gradientPreview.style.backgroundColor || "#ffffff",
-
-          ) || "#ffffff";
-
-        gradientPreview.style.backgroundColor = baseColor;
-
-        gradientPreview.style.backgroundImage = "";
-
-        gradientPreview.style.backgroundSize = "";
-
-        gradientPreview.style.backgroundRepeat = "";
-
-        if (!gradientData) {
-
-          return;
-
+      function updateGradientPreviewBackground() {
+        // The artwork itself renders on the canvas; transparency stays neutral.
+        if (gradientPreview) {
+          gradientPreview.style.removeProperty("background-color");
+          gradientPreview.style.removeProperty("background-image");
         }
+      }
 
-        var width = gradientPreviewMeta.canvasWidth;
-
-        var height = gradientPreviewMeta.canvasHeight;
-
-        if (!width || !height) return;
-
-        if (!gradientPreviewBgCanvas) {
-
-          gradientPreviewBgCanvas = document.createElement("canvas");
-
-          gradientPreviewBgCtx = gradientPreviewBgCanvas.getContext("2d");
-
-        }
-
-        if (
-
-          gradientPreviewBgCanvas.width !== width ||
-
-          gradientPreviewBgCanvas.height !== height
-
-        ) {
-
-          gradientPreviewBgCanvas.width = width;
-
-          gradientPreviewBgCanvas.height = height;
-
-        }
-
-        var ctx = gradientPreviewBgCtx;
-
-        if (!ctx) return;
-
-        ctx.save();
-
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-
-        ctx.clearRect(0, 0, width, height);
-
-        ctx.fillStyle = baseColor;
-
-        ctx.fillRect(0, 0, width, height);
-
-        var gradientPaint = resolveGradientPaint(
-
-          ctx,
-
-          gradientData,
-
-          gradientPreviewMeta.boundsX,
-
-          gradientPreviewMeta.boundsY,
-
-          gradientPreviewMeta.boundsW,
-
-          gradientPreviewMeta.boundsH,
-
-          baseColor,
-
-        );
-
-        if (gradientPaint) {
-
-          ctx.fillStyle = gradientPaint;
-
-          ctx.fillRect(0, 0, width, height);
-
-        }
-
-        ctx.restore();
-
-        try {
-
-          var dataUrl = gradientPreviewBgCanvas.toDataURL("image/png");
-
-          gradientPreview.style.backgroundImage = "url(" + dataUrl + ")";
-
-          gradientPreview.style.backgroundSize = "100% 100%";
-
-          gradientPreview.style.backgroundRepeat = "no-repeat";
-
-        } catch (_err) {
-
-          gradientPreview.style.backgroundImage = "";
-
-          gradientPreview.style.backgroundSize = "";
-
-          gradientPreview.style.backgroundRepeat = "";
-
-        }
-
+      var gradientStopOrderTimer = null;
+      var gradientStopPointerActive = false;
+      function scheduleGradientStopOrder() {
+        clearTimeout(gradientStopOrderTimer);
+        gradientStopOrderTimer = setTimeout(function () {
+          gradientStopOrderTimer = null;
+          if (!gradientStopPointerActive && !gradientOverlay.hidden) renderGradientStops();
+        }, 0);
+      }
+      gradientOverlay.addEventListener("pointerdown", function () { gradientStopPointerActive = true; }, true);
+      function finishGradientStopPointer() {
+        if (!gradientStopPointerActive) return;
+        gradientStopPointerActive = false;
+        // Run after click, so committing an input cannot move the clicked button away.
+        scheduleGradientStopOrder();
+      }
+      document.addEventListener("pointerup", finishGradientStopPointer, true);
+      document.addEventListener("pointercancel", finishGradientStopPointer, true);
+      window.addEventListener("blur", finishGradientStopPointer);
+      function focusGradientStop(stop) {
+        var row = Array.from(gradientStopsRoot.children).find(function (candidate) { return candidate._gradientStop === stop; });
+        if (row) row.querySelector('[type="color"]').focus();
+        else gradientAddStopButton.focus();
       }
 
       function renderGradientStops() {
-
         if (!gradientStopsRoot) return;
-
-        gradientStopsRoot.innerHTML = "";
-
-        var stops = gradientEditorState.stops.slice().sort(function (a, b) {
-
+        var focused = document.activeElement;
+        var rows = new Map(Array.from(gradientStopsRoot.children).map(function (row) {
+          return [row._gradientStop, row];
+        }));
+        var stops = gradientEditorState.stops;
+        if (activeCanvasColorSampler && activeCanvasColorSampler.overlay === gradientOverlay &&
+            (rows.size !== stops.length || stops.some(function (stop) { return !rows.has(stop); }))) {
+          cancelCanvasColorSampling(false);
+        }
+        // Endpoints retain their identity even when an interior stop reaches 0/100.
+        var first = stops[0], last = stops[stops.length - 1];
+        stops = [first].concat(stops.slice(1, -1).sort(function (a, b) {
           return a.position - b.position;
-
-        });
-
+        }), [last]);
         gradientEditorState.stops = stops;
-
         stops.forEach(function (stop, index) {
-
-          var row = document.createElement("div");
-
-          row.className = "gradient-stop";
-
-          row.dataset.index = index;
-
-          var colorInput = document.createElement("input");
-
-          colorInput.type = "color";
-
-          colorInput.value = normalizeHexColor(stop.color, "#ffffff") || "#ffffff";
-
-          colorInput.addEventListener("input", function () {
-
-            stop.color = colorInput.value;
-
-            scheduleGradientPreview();
-
-          });
-
-          var positionWrapper = document.createElement("div");
-
-          positionWrapper.style.display = "grid";
-
-          positionWrapper.style.gap = "4px";
-
-          var positionRange = document.createElement("input");
-
-          positionRange.type = "range";
-
-          positionRange.min = "0";
-
-          positionRange.max = "100";
-
-          positionRange.step = "1";
-
-          positionRange.value = stop.position;
-
-          var positionNumber = document.createElement("input");
-
-          positionNumber.type = "number";
-
-          positionNumber.min = "0";
-
-          positionNumber.max = "100";
-
-          positionNumber.step = "1";
-
-          positionNumber.value = stop.position;
-
-          var syncPosition = function (value) {
-
-            var clamped = clampStopPosition(value);
-
-            stop.position = clamped;
-
-            positionRange.value = clamped;
-
-            positionNumber.value = clamped;
-
-            scheduleGradientPreview();
-
-          };
-
-          positionRange.addEventListener("input", function () {
-
-            syncPosition(positionRange.value);
-
-          });
-
-          positionNumber.addEventListener("input", function () {
-
-            syncPosition(positionNumber.value);
-
-          });
-
-          if (index === 0 || index === stops.length - 1) {
-
-            positionRange.disabled = true;
-
-            positionNumber.disabled = true;
-
-            stop.position = index === 0 ? 0 : 100;
-
-            positionRange.value = stop.position;
-
-            positionNumber.value = stop.position;
-
+          var endpoint = index === 0 || index === stops.length - 1;
+          if (endpoint) stop.position = index === 0 ? 0 : 100;
+          var row = rows.get(stop);
+          var name = endpoint ? tr(index === 0 ? "gradient.start" : "gradient.end") : tr("gradient.stop", { number: index + 1 });
+          if (!row) {
+            row = document.createElement("div");
+            row.className = "gradient-stop";
+            row._gradientStop = stop;
+            row.dataset.index = index;
+            row.style.setProperty("--stop-color", stop.color);
+            var colorControl = document.createElement("span");
+            colorControl.className = "gradient-color-control gradient-stop-color-control";
+            var colorInput = document.createElement("input");
+            colorInput.type = "color";
+            colorInput.dataset.gradientField = "color";
+            colorInput.value = normalizeHexColor(stop.color, "#ffffff") || "#ffffff";
+            colorInput.setAttribute("aria-label", name + ": " + tr("gradient.color"));
+            colorInput.addEventListener("input", function () {
+              stop.color = colorInput.value;
+              row.style.setProperty("--stop-color", stop.color);
+              scheduleGradientPreview();
+            });
+            colorControl.appendChild(colorInput);
+            installCanvasColorSamplerControl(colorInput, colorControl);
+            var positionWrapper = document.createElement("label");
+            positionWrapper.className = "gradient-stop-position";
+            var caption = document.createElement("span");
+            caption.className = "gradient-stop-caption";
+            caption.textContent = name;
+            var positionNumber = document.createElement("input");
+            positionNumber.type = "number";
+            positionNumber.min = "0";
+            positionNumber.max = "100";
+            positionNumber.step = "0.1";
+            positionNumber.dataset.gradientField = "position";
+            positionNumber.setAttribute("aria-label", name + ": " + tr("gradient.position"));
+            var unit = document.createElement("span");
+            unit.textContent = "%";
+            unit.setAttribute("aria-hidden", "true");
+            positionWrapper.append(caption, positionNumber, unit);
+            var positionRange = document.createElement("input");
+            positionRange.type = "range";
+            positionRange.min = "0";
+            positionRange.max = "100";
+            positionRange.step = "0.1";
+            positionRange.dataset.gradientField = "range";
+            positionRange.setAttribute("aria-label", name + ": " + tr("gradient.position"));
+            positionNumber.value = positionRange.value = stop.position;
+            positionNumber.disabled = positionRange.disabled = endpoint;
+            function syncPosition(value) {
+              if (value === "" || !Number.isFinite(Number(value))) return;
+              stop.position = clampStopPosition(value);
+              positionRange.value = stop.position;
+              scheduleGradientPreview();
+            }
+            positionNumber.addEventListener("input", function () { syncPosition(positionNumber.value); });
+            positionNumber.addEventListener("change", function () {
+              syncPosition(positionNumber.value);
+              positionNumber.value = stop.position;
+              scheduleGradientStopOrder();
+            });
+            positionNumber.addEventListener("blur", function () { positionNumber.value = stop.position; });
+            positionRange.addEventListener("input", function () {
+              syncPosition(positionRange.value);
+              positionNumber.value = stop.position;
+            });
+            positionRange.addEventListener("change", scheduleGradientStopOrder);
+            var removeButton = document.createElement("button");
+            removeButton.type = "button";
+            removeButton.className = "gradient-stop-remove";
+            removeButton.dataset.gradientField = "remove";
+            removeButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg>';
+            removeButton.disabled = endpoint;
+            removeButton.setAttribute("aria-label", tr("gradient.removeStop") + ": " + name);
+            i18n.bind(removeButton, "title", function () { return endpoint ? tr("gradient.fixed") : tr("gradient.removeStop"); });
+            removeButton.addEventListener("click", function () {
+              var at = gradientEditorState.stops.indexOf(stop);
+              if (at <= 0 || at === gradientEditorState.stops.length - 1) return;
+              gradientEditorState.stops.splice(at, 1);
+              renderGradientStops();
+              var interior = gradientEditorState.stops.slice(1, -1);
+              focusGradientStop(interior[Math.min(at - 1, interior.length - 1)]);
+            });
+            row.append(colorControl, positionWrapper, positionRange, removeButton);
           }
-
-          positionWrapper.appendChild(positionRange);
-
-          positionWrapper.appendChild(positionNumber);
-
-          var removeButton = document.createElement("button");
-
-          removeButton.type = "button";
-
-          removeButton.className = "gradient-stop-remove";
-
-          removeButton.textContent = "X";
-
-          removeButton.setAttribute("aria-label", "Remove color stop");
-
-          removeButton.title = "Remove stop";
-
-          removeButton.addEventListener("click", function () {
-
-            if (gradientEditorState.stops.length <= 2) return;
-
-            gradientEditorState.stops.splice(index, 1);
-
-            renderGradientStops();
-
-            scheduleGradientPreview();
-
+          row.dataset.index = index;
+          row.querySelector(".gradient-stop-caption").textContent = name;
+          row.querySelector('[type="color"]').setAttribute("aria-label", name + ": " + tr("gradient.color"));
+          row.querySelectorAll('[type="number"], [type="range"]').forEach(function (input) {
+            input.setAttribute("aria-label", name + ": " + tr("gradient.position"));
           });
-
-          row.appendChild(colorInput);
-
-          row.appendChild(positionWrapper);
-
-          row.appendChild(removeButton);
-
-          gradientStopsRoot.appendChild(row);
-
+          row.querySelector(".gradient-stop-remove").setAttribute("aria-label", tr("gradient.removeStop") + ": " + name);
+          var before = gradientStopsRoot.children[index] || null;
+          if (before !== row) {
+            // moveBefore preserves focus and native control state for existing rows.
+            if (row.parentNode === gradientStopsRoot && gradientStopsRoot.moveBefore) gradientStopsRoot.moveBefore(row, before);
+            else gradientStopsRoot.insertBefore(row, before);
+          }
+          rows.delete(stop);
         });
-
+        rows.forEach(function (row) { row.remove(); });
+        if (focused && focused.isConnected && document.activeElement !== focused && gradientStopsRoot.contains(focused)) {
+          focused.focus({ preventScroll: true });
+        }
+        gradientAddStopButton.disabled = stops.length >= 5;
+        gradientOverlay.querySelector("[data-gradient-limit]").hidden = stops.length < 5;
+        setCanvasColorSamplerButtonState(activeCanvasColorSampler && activeCanvasColorSampler.input);
         scheduleGradientPreview();
-
       }
 
       var gradientPreviewFrame = null;
 
       function scheduleGradientPreview() {
+        syncGradientRangeControls();
 
         if (gradientPreviewFrame != null) return;
 
@@ -67228,7 +67747,12 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       }
 
-      function openGradientEditor(targetId) {
+      var gradientOpener = null;
+
+      function openGradientEditor(targetId, opener) {
+        var activeOpener = document.activeElement;
+        gradientOpener = activeOpener && activeOpener !== document.body && activeOpener.getClientRects().length
+          ? activeOpener : opener;
 
         if (!gradientOverlay) return;
 
@@ -67252,7 +67776,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           if (!bubble || !bubble.id) {
 
-            alert("Select a bubble to apply a gradient fill.");
+            alert(tr("ui.select_a_bubble_to_apply_a_gradient_fill"));
 
             return;
 
@@ -67374,9 +67898,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (dialogTitle) {
 
-          dialogTitle.firstChild.textContent =
-
-            config.title || "Gradient Fill";
+          i18n.bind(dialogTitle.querySelector("[data-gradient-title]"), "textContent", function () { return tr("gradient.title." + gradientEditorState.targetId); });
 
         }
 
@@ -67505,6 +68027,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         renderGradientStops();
 
         gradientOverlay.hidden = false;
+        gradientOverlay.querySelector(".gradient-body").scrollTop = 0;
 
         gradientOverlay.setAttribute("aria-hidden", "false");
 
@@ -67518,7 +68041,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         setTimeout(function () {
 
-          if (gradientDialog) gradientDialog.focus();
+          if (gradientDialog && !activeCanvasColorSampler && !(linuxColorPicker && linuxColorPicker.isOpen()) && !gradientDialog.contains(document.activeElement)) gradientDialog.focus();
 
         }, 0);
 
@@ -67528,10 +68051,15 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (!gradientOverlay) return;
 
+        cancelCanvasColorSampling(false);
+        suppressCanvasSamplerExitClick = false;
+
         gradientOverlay.hidden = true;
 
         gradientOverlay.setAttribute("aria-hidden", "true");
 
+        if (gradientOpener && gradientOpener.isConnected) gradientOpener.focus();
+        gradientOpener = null;
         gradientEditorState.targetId = null;
 
         gradientEditorState.bubbleId = null;
@@ -67580,15 +68108,10 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         }
 
-        gradientEditorState.stops.push({
-
-          color: "#ffffff",
-
-          position: clampStopPosition(insertPosition),
-
-        });
-
+        var addedStop = { color: "#ffffff", position: clampStopPosition(insertPosition) };
+        gradientEditorState.stops.splice(gradientEditorState.stops.length - 1, 0, addedStop);
         renderGradientStops();
+        focusGradientStop(addedStop);
 
       }
 
@@ -68033,6 +68556,66 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       }
 
+      document.addEventListener("keydown", function (event) {
+        if (!activeCanvasColorSampler || (event.key !== "Escape" && event.key !== "Tab")) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        cancelCanvasColorSampling(true);
+      }, true);
+
+      document.addEventListener("pointermove", function (event) {
+        if (!activeCanvasColorSampler) return;
+        var rect = scroller.getBoundingClientRect();
+        var inside = toCanvasPoint(event).inside && event.clientX >= rect.left &&
+          event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom;
+        if (inside) {
+          activeCanvasColorSampler.enteredCanvas = true;
+          canvasColorMagnifier.move(event);
+        }
+        else if (activeCanvasColorSampler.enteredCanvas) {
+          suppressCanvasSamplerExitClick = true;
+          cancelCanvasColorSampling(true);
+        }
+      }, true);
+
+      document.addEventListener("pointerdown", function (event) {
+        // A fresh gesture ends suppression from a cancelled or completed pick.
+        suppressCanvasSamplerClick = false;
+        if (suppressCanvasSamplerExitClick) {
+          suppressCanvasSamplerExitClick = false;
+          if (!gradientDialog || !gradientDialog.contains(event.target)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            suppressCanvasSamplerClick = true;
+            return;
+          }
+        }
+        if (!activeCanvasColorSampler) return;
+        if (event.target.closest && event.target.closest(".canvas-color-sampler-button")) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        suppressCanvasSamplerClick = true;
+        var point = toCanvasPoint(event);
+        var rect = scroller.getBoundingClientRect();
+        var withinViewport = event.clientX >= rect.left && event.clientX < rect.right &&
+          event.clientY >= rect.top && event.clientY < rect.bottom;
+        if (event.button === 0 && point.inside && withinViewport) sampleCanvasColor(event);
+        else cancelCanvasColorSampling(true);
+      }, true);
+
+      ["pointerup", "mouseup", "click", "dblclick", "contextmenu"].forEach(function (type) {
+        document.addEventListener(type, function (event) {
+          if (!suppressCanvasSamplerClick && !(activeCanvasColorSampler && type === "contextmenu")) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          if (type === "contextmenu" && activeCanvasColorSampler) cancelCanvasColorSampling(true);
+          if (type === "click" || type === "contextmenu") {
+            setTimeout(function () { suppressCanvasSamplerClick = false; }, 0);
+          }
+        }, true);
+      });
+
+
       if (gradientCloseButton) {
 
         gradientCloseButton.addEventListener("click", function () {
@@ -68141,47 +68724,11 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       }
 
-      if (gradientCenterXInput) {
 
-        gradientCenterXInput.addEventListener("input", function () {
 
-          gradientEditorState.centerX = clampPercent(gradientCenterXInput.value);
 
-          gradientCenterXInput.value = gradientEditorState.centerX;
 
-          scheduleGradientPreview();
 
-        });
-
-      }
-
-      if (gradientCenterYInput) {
-
-        gradientCenterYInput.addEventListener("input", function () {
-
-          gradientEditorState.centerY = clampPercent(gradientCenterYInput.value);
-
-          gradientCenterYInput.value = gradientEditorState.centerY;
-
-          scheduleGradientPreview();
-
-        });
-
-      }
-
-      if (gradientRadiusInput) {
-
-        gradientRadiusInput.addEventListener("input", function () {
-
-          gradientEditorState.radius = clampRadius(gradientRadiusInput.value);
-
-          gradientRadiusInput.value = gradientEditorState.radius;
-
-          scheduleGradientPreview();
-
-        });
-
-      }
 
       if (gradientDoubleInnerInput) {
 
@@ -68215,39 +68762,77 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       }
 
-      if (gradientDoubleSplitInput) {
 
-        gradientDoubleSplitInput.addEventListener("input", function () {
 
-          var value = clampDoubleOutlineSplit(gradientDoubleSplitInput.value);
 
-          gradientEditorState.doubleSplit = value;
 
-          gradientDoubleSplitInput.value = value;
-
+      var gradientRangeBindings = [];
+      function syncGradientRangeControls() {
+        if (!gradientRangeBindings) return;
+        gradientRangeBindings.forEach(function (binding) {
+          binding.range.value = gradientEditorState[binding.key];
+          binding.range.disabled = binding.input.disabled;
+        });
+        var dial = gradientOverlay && gradientOverlay.querySelector(".gradient-direction");
+        if (dial) dial.style.setProperty("--angle", gradientEditorState.angle + "deg");
+      }
+      function bindGradientRange(input, key, normalize, labelKey) {
+        if (!input) return;
+        var range = document.createElement("input");
+        range.type = "range";
+        range.min = input.min;
+        range.max = input.max;
+        range.step = input.step || "1";
+        range.dataset.gradientRange = key;
+        range.setAttribute("aria-label", tr(labelKey));
+        range.setAttribute("data-i18n-aria-label", labelKey);
+        input.setAttribute("aria-label", tr(labelKey));
+        input.setAttribute("data-i18n-aria-label", labelKey);
+        var pair = document.createElement("span");
+        pair.className = "gradient-value-pair";
+        input.parentNode.insertBefore(pair, input);
+        pair.append(input, range);
+        gradientRangeBindings.push({ input: input, range: range, key: key });
+        input.addEventListener("input", function () {
+          if (input.value === "" || !Number.isFinite(Number(input.value))) return;
+          gradientEditorState[key] = normalize(input.value);
           updateDoubleSplitDisplay();
-
-          if (gradientEditorState.mode === "double") {
-
-            scheduleGradientPreview();
-
-          }
-
-        });
-
-      }
-
-      if (gradientAngleInput) {
-
-        gradientAngleInput.addEventListener("input", function () {
-
-          gradientEditorState.angle = clampGradientAngle(gradientAngleInput.value);
-
           scheduleGradientPreview();
-
         });
-
+        function commit() {
+          input.value = gradientEditorState[key];
+          syncGradientRangeControls();
+        }
+        input.addEventListener("change", commit);
+        input.addEventListener("blur", commit);
+        range.addEventListener("input", function () {
+          gradientEditorState[key] = normalize(range.value);
+          input.value = gradientEditorState[key];
+          updateDoubleSplitDisplay();
+          scheduleGradientPreview();
+        });
       }
+      bindGradientRange(gradientAngleInput, "angle", clampGradientAngle, "gradient.angle");
+      bindGradientRange(gradientCenterXInput, "centerX", clampPercent, "gradient.centerX");
+      bindGradientRange(gradientCenterYInput, "centerY", clampPercent, "gradient.centerY");
+      bindGradientRange(gradientRadiusInput, "radius", clampRadius, "gradient.radius");
+      bindGradientRange(gradientDoubleSplitInput, "doubleSplit", clampDoubleOutlineSplit, "gradient.thickness");
+      var gradientDial = document.createElement("span");
+      gradientDial.className = "gradient-direction";
+      gradientDial.setAttribute("aria-hidden", "true");
+      gradientAngleContainer.prepend(gradientDial);
+      gradientOverlay.addEventListener("keydown", function (event) {
+        if (event.key !== "Tab" || activeCanvasColorSampler) return;
+        var controls = Array.from(gradientDialog.querySelectorAll('button, input, [tabindex="0"]')).filter(function (el) {
+          return !el.disabled && el.tabIndex >= 0 && el.getClientRects().length > 0;
+        });
+        var first = controls[0], last = controls[controls.length - 1];
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === gradientDialog)) {
+          event.preventDefault(); last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault(); first.focus();
+        }
+      });
 
       if (gradientOverlay) {
 
@@ -68577,7 +69162,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             var targetId = btn.getAttribute("data-gradient-target");
 
-            openGradientEditor(targetId);
+            openGradientEditor(targetId, btn);
 
           });
 
@@ -69173,9 +69758,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       function updateDockLayoutMenuButton() {
         var button = document.getElementById("mi-dock-layout-chooser");
         if (!button) return;
-        button.textContent = tr("menu.chooseDockLayoutCurrent", {
-          layout: tr(activeDockLayoutName === "modern" ? "dockLayouts.modern" : "dockLayouts.twoRow"),
-        });
+        i18n.setText(button, "menu.chooseDockLayout");
       }
 
       function applyDockLayout(layoutName, options) {
@@ -69388,7 +69971,15 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       }
 
+      var bubbleSliders = window.SoapyPanels.ui.bubbleSliders.bind({
+        pageSize: function () { return state.bg; },
+        bindSelection: bindPropControlToCurrentSelection,
+        dragging: function (range) { return range === rangeDragTarget; },
+      });
+      bubbleSliders.sync();
+
       function updatePanels(options) {
+        if (arrowCurveEditor) arrowCurveEditor.refresh();
 
         options = options || {};
 
@@ -69575,6 +70166,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (speechTailSeamReportButton) speechTailSeamReportButton.disabled = true;
 
           syncStrokeStyleDropdownUI();
+          if (bubbleSliders) bubbleSliders.sync();
 
           return;
 
@@ -70442,7 +71034,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             var showTailShadowToggle = bubbleShadowEnabled && isCombinedMode && tailEnabled;
             if (bubbleShadowEnabled) syncCombinedShadowColorAndOpacity(b);
-            var shadowControlsLabel = "Shadow";
+            var shadowControlsLabel = tr("common.shadow");
             var activeEl = document.activeElement;
             var bubbleShadowColorFocused = activeEl === bubbleShadowColorInput;
             var bubbleShadowOpacityFocused = activeEl === bubbleShadowOpacityInput;
@@ -71240,7 +71832,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             }
 
             if (tailWidthText) {
-              tailWidthText.textContent = attachedSoloConnectorTarget ? "Source W" : "W";
+              i18n.bind(tailWidthText, "textContent", function () { return attachedSoloConnectorTarget ? tr("ui.source_w") : "W"; });
             }
 
             if (tailEndWidthInput) {
@@ -72272,7 +72864,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             var eb = $("#btnEditSpikes");
 
-            if (eb) eb.textContent = state.editSpikes ? tr("docker.doneEditingSpikes") : tr("docker.editSpikes");
+            if (eb) i18n.bind(eb, "textContent", function () { return state.editSpikes ? tr("docker.doneEditingSpikes") : tr("docker.editSpikes"); });
 
             if (eb) eb.setAttribute("aria-pressed", state.editSpikes ? "true" : "false");
 
@@ -72634,7 +73226,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
               var jit = !!(b.cloud && b.cloud.jitter);
 
-              rbCloud.textContent = jit ? tr("docker.resetSymmetry") : tr("docker.randomizeScallops");
+              i18n.bind(rbCloud, "textContent", function () { return jit ? tr("docker.resetSymmetry") : tr("docker.randomizeScallops"); });
 
               rbCloud.setAttribute("aria-pressed", jit ? "true" : "false");
 
@@ -72670,7 +73262,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
               rbCloud2.style.display = "inline-block";
 
-              rbCloud2.textContent = tr("docker.randomizeScallops");
+              i18n.setText(rbCloud2, "docker.randomizeScallops");
 
             }
 
@@ -73079,11 +73671,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           setToggleButtonState(tailCurveButton, tailCurveSupported && state.editTailCurvature);
 
-          tailCurveButton.textContent = state.editTailCurvature
-
-            ? "Done editing curvature"
-
-            : "Edit tail curvature";
+          i18n.bind(tailCurveButton, "textContent", function () { return state.editTailCurvature ? tr("ui.done_editing_curvature") : tr("docker.editTailCurvature"); });
 
         }
 
@@ -73230,6 +73818,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
 
         syncCloudTailControls(cloudTailControlsFlag, cloudTailTailRef, cloudTailDotsCount);
+        if (bubbleSliders) bubbleSliders.sync();
 
         if (options.skipAnchorSync) {
           incrementSelectionPerformanceCounter("fullAnchorSyncsAvoided");
@@ -73456,18 +74045,19 @@ window.SoapyPanels = window.SoapyPanels || {};
         setInputValueIfChanged($("#propW"), w);
         setInputValueIfChanged($("#propH"), h);
         setInputValueIfChanged($("#propRot"), rot);
+        if (bubbleSliders) bubbleSliders.syncGeometry();
         syncTextInspectorGeometryInputs(b);
       }
 
       function syncGeometryLayerIndicatorNow(b) {
         var layerIndicator = $("#layerIndicator");
         if (!layerIndicator) return;
-        var nextText = "Layer --";
+        var nextText = tr("ui.layer");
         if (b) {
           var layerIndex = indexOfSelected();
-          var layerAboveTag = isBubbleRenderedAboveStickers(b) ? " (Above stickers)" : "";
+          var layerAboveTag = isBubbleRenderedAboveStickers(b) ? tr("ui.aboveStickers") : "";
           nextText =
-            layerIndex >= 0 ? "Layer " + (layerIndex + 1) + layerAboveTag : "Layer --";
+            layerIndex >= 0 ? tr("ui.layerNumber", { number: layerIndex + 1, placement: layerAboveTag }) : tr("ui.layer");
         }
         if (layerIndicator.textContent !== nextText) layerIndicator.textContent = nextText;
       }
@@ -73483,6 +74073,8 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function setBrushToolActive(toolName, nextActive) {
+
+        if (activeCanvasColorSampler) cancelCanvasColorSampling(false);
 
         var enable = !!nextActive;
 
@@ -73536,6 +74128,8 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function setPanToolActive(nextActive) {
+        if (activeCanvasColorSampler) cancelCanvasColorSampling(false);
+
         var enable = !!nextActive;
 
         if (enable && isAnyBrushToolActive()) {
@@ -73762,19 +74356,11 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
 
         if (paintBrushSectionHeading) {
-          paintBrushSectionHeading.textContent = maskToolActive
-            ? "Mask brush"
-            : paintEraserToolActive
-              ? "Paint eraser"
-              : "Paint brush";
+          i18n.bind(paintBrushSectionHeading, "textContent", function () { return maskToolActive ? tr("toolbox.maskBrush") : paintEraserToolActive ? tr("toolbox.paintEraser") : tr("toolbox.paintBrush"); });
         }
 
         if (paintBrushSectionHelp) {
-          paintBrushSectionHelp.textContent = maskToolActive
-            ? "Brush over the selected bubble to edit its opacity mask."
-            : paintEraserToolActive
-              ? "Erase painted areas from the canvas."
-              : "Paint over the canvas, bubbles, and stickers.";
+          i18n.bind(paintBrushSectionHelp, "textContent", function () { return maskToolActive ? tr("ui.brush_over_the_selected_bubble_to_edit_its_opacity_mask") : paintEraserToolActive ? tr("ui.erase_painted_areas_from_the_canvas") : tr("paintBrush.help"); });
         }
 
         if (maskBrushControlsEl) {
@@ -74757,11 +75343,86 @@ window.SoapyPanels = window.SoapyPanels || {};
           anchorEl.setPointerCapture(ev.pointerId);
         }
         activeAnchorMovePointerId = ev.pointerId;
+        beginBubbleAlignment(bubble, moveMembers, ev, function (event) {
+          anchorEl.dispatchEvent(new PointerEvent("pointermove", Object.assign({ bubbles: true }, event)));
+        });
         changedDuringDrag = false;
         invalidateDragStageCache();
         drawOverlayOnly();
         return true;
       }
+
+      var alignmentOverlay = window.SoapyPanels.selection.alignmentOverlay.createOverlay({
+        element: $("#alignmentGuides"), document: document,
+        requestFrame: window.requestAnimationFrame.bind(window), cancelFrame: window.cancelAnimationFrame.bind(window),
+        formatGap: function (gap) {
+          return tr("alignment.gap", { gap: new Intl.NumberFormat(document.documentElement.lang || "en", { maximumFractionDigits: 1 }).format(gap) });
+        }
+      });
+      var alignmentStorage = null;
+      try { alignmentStorage = window.localStorage; } catch (_alignmentStorageError) { }
+      var alignmentController = window.SoapyPanels.selection.alignmentController.createController({
+        storage: alignmentStorage, onGuides: alignmentOverlay.render
+      });
+      var alignmentMoveReplay = null;
+      var alignmentLastEvent = null;
+      function beginBubbleAlignment(bubble, members, event, replay) {
+        alignmentMoveReplay = replay;
+        alignmentLastEvent = null;
+        alignmentController.begin({ bubbles: state.bubbles, movingIds: members.map(function (member) { return member.id; }),
+          canvas: { w: state.bg.w, h: state.bg.h }, pointerId: event.pointerId, selectionId: bubble.id });
+      }
+      function resolveBubbleAlignment(dx, dy, event) {
+        alignmentLastEvent = { clientX: event.clientX, clientY: event.clientY, pointerId: event.pointerId,
+          ctrlKey: event.ctrlKey, metaKey: event.metaKey, shiftKey: event.shiftKey, altKey: event.altKey,
+          preventDefault: function () {}, stopPropagation: function () {} };
+        return alignmentController.update({ dx: dx, dy: dy, scale: getDomCanvasScale(),
+          bypass: /Mac|iPhone|iPad/.test(navigator.platform) ? event.metaKey : event.ctrlKey,
+          pointerId: event.pointerId, selectionId: state.selectedId });
+      }
+      function clearBubbleAlignment(pointerId) {
+        if (!alignmentController) return;
+        if (pointerId != null && alignmentController.inspect().pointerId !== pointerId) return;
+        alignmentController.clear(); alignmentMoveReplay = null; alignmentLastEvent = null;
+      }
+      function refreshAlignmentMenu() {
+        if (!alignmentController) return;
+        var mode = alignmentController.getMode();
+        document.querySelectorAll("[data-alignment-mode]").forEach(function (button) {
+          button.setAttribute("aria-checked", button.getAttribute("data-alignment-mode") === mode ? "true" : "false");
+        });
+      }
+      document.querySelectorAll("[data-alignment-mode]").forEach(function (button) {
+        button.addEventListener("click", function () {
+          alignmentController.setMode(button.getAttribute("data-alignment-mode"));
+          refreshAlignmentMenu();
+        });
+      });
+      refreshAlignmentMenu();
+      $("#alignmentGuidesMenu").addEventListener("click", function (event) {
+        if (event.target.closest("summary")) event.stopPropagation();
+      });
+      $("#alignmentGuidesMenu").addEventListener("keydown", function (event) {
+        event.stopPropagation();
+        var buttons = Array.from(document.querySelectorAll("[data-alignment-mode]"));
+        var index = buttons.indexOf(document.activeElement);
+        if (event.key === "Escape") { closeAllMenus(); $("#menu-help").focus(); event.preventDefault(); }
+        else if (["ArrowDown", "ArrowUp", "Home", "End"].indexOf(event.key) !== -1) {
+          $("#alignmentGuidesMenu").open = true;
+          var next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+            : (index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+          buttons[next].focus(); event.preventDefault();
+        }
+      });
+      function updateAlignmentModifier(event) {
+        if (!alignmentMoveReplay || !alignmentLastEvent || (event.key !== "Control" && event.key !== "Meta")) return;
+        var replay = Object.assign({}, alignmentLastEvent, { ctrlKey: event.ctrlKey, metaKey: event.metaKey });
+        alignmentMoveReplay(replay);
+      }
+      window.addEventListener("keydown", updateAlignmentModifier);
+      window.addEventListener("keyup", updateAlignmentModifier);
+      window.addEventListener("blur", function () { clearBubbleAlignment(); });
+      document.addEventListener("lostpointercapture", function (event) { clearBubbleAlignment(event.pointerId); }, true);
 
       function collectBubbleComponentMembers(bubble) {
         if (!bubble) return [];
@@ -75596,7 +76257,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             b.textLineHeight = clamped;
 
-            e.value = (Math.round(clamped * 100) / 100).toString();
+            setInputValueIfChanged(e, Math.round(clamped * 100) / 100);
 
           },
 
@@ -75616,7 +76277,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             b.textLetterSpacing = clamped;
 
-            e.value = (Math.round(clamped * 100) / 100).toString();
+            setInputValueIfChanged(e, Math.round(clamped * 100) / 100);
 
           },
 
@@ -77325,6 +77986,11 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             var ratio = clampArrowShaftRatio(percent / 100);
 
+            if (!arrowGeometry.build(Object.assign({}, b, { arrowShaftRatio: ratio }), 0, 0, b.w, b.h).valid) {
+              if (arrowCurveEditor) arrowCurveEditor.setLimit();
+              e.value = Math.round(clampArrowShaftRatio(b.arrowShaftRatio) * 100);
+              return;
+            }
             b.arrowShaftRatio = ratio;
 
             var range = $("#propArrowBaseRange");
@@ -77349,6 +78015,11 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             var ratio = clampArrowShaftRatio(percent / 100);
 
+            if (!arrowGeometry.build(Object.assign({}, b, { arrowShaftRatio: ratio }), 0, 0, b.w, b.h).valid) {
+              if (arrowCurveEditor) arrowCurveEditor.setLimit();
+              e.value = Math.round(clampArrowShaftRatio(b.arrowShaftRatio) * 100);
+              return;
+            }
             b.arrowShaftRatio = ratio;
 
             var number = $("#propArrowBase");
@@ -77529,7 +78200,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           function (b, e) {
 
-            b.w = Math.max(40, parseFloat(e.value || 40));
+            var width = Math.max(40, parseFloat(e.value || 40));
+            if (canResizeArrow(b, width, b.h)) b.w = width;
+            else e.value = b.w;
 
           },
 
@@ -77541,7 +78214,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           function (b, e) {
 
-            b.h = Math.max(40, parseFloat(e.value || 40));
+            var height = Math.max(40, parseFloat(e.value || 40));
+            if (canResizeArrow(b, b.w, height)) b.h = height;
+            else e.value = b.h;
 
           },
 
@@ -78306,6 +78981,8 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         }
 
+        var importSignal = guardedMediaController.signal;
+        var rejectedImages = [];
         var pending = 0;
 
         var added = 0;
@@ -78330,6 +79007,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
 
         function finalizeBatch() {
+          if (importSignal.aborted) return;
+          if (rejectedImages.length) alert(rejectedImages.join("\n"));
           if (!added) return;
 
           resizeCanvasToBackground();
@@ -78519,7 +79198,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             function handleLoaded(srcUrl) {
               if (settled) return;
-              var isGif = isGifFile(f);
+              var isGif = !!img._soapyGifRuntime || isGifFile(f);
               var entry = addBackgroundImage(img, srcUrl, {
                 overrides: isGif
                   ? {
@@ -78553,13 +79232,14 @@ window.SoapyPanels = window.SoapyPanels || {};
               handleLoaded(runtimeSrc);
             };
 
-            img.onerror = function () {
+            img.onerror = function (error) {
+              console.error("Image import failed", error);
+              rejectedImages.push((isGifFile(f) || (error && /^GIF_/.test(error.code || "")))
+                ? tr("gifSafety.importRejected", { name: f.name || "GIF", reason: gifErrorText(error) })
+                : tr("errors.imageImport", { name: f.name || tr("ui.mediaImage") }));
               finalizeOne(false);
             };
 
-            timeoutId = setTimeout(function () {
-              finalizeOne(false);
-            }, 20000);
 
             img.decoding = "async";
 
@@ -78574,14 +79254,7 @@ window.SoapyPanels = window.SoapyPanels || {};
               try {
                 runtimeSrc = URL.createObjectURL(f);
                 usedObjectUrl = true;
-                img.src = runtimeSrc;
-                if (typeof img.decode === "function") {
-                  img.decode()
-                    .then(function () {
-                      handleLoaded(runtimeSrc);
-                    })
-                    .catch(function () { });
-                }
+                loadGuardedMediaImage(img, runtimeSrc, function (image) { img = image; }, { blob: f, gif: isGifFile(f), report: false, cancel: function () { finalizeOne(false); } });
                 return;
               } catch (_e) {
                 runtimeSrc = null;
@@ -78599,14 +79272,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                   return;
                 }
                 runtimeSrc = dataUrl;
-                img.src = dataUrl;
-                if (typeof img.decode === "function") {
-                  img.decode()
-                    .then(function () {
-                      handleLoaded(dataUrl);
-                    })
-                    .catch(function () { });
-                }
+                loadGuardedMediaImage(img, dataUrl, function (image) { img = image; }, { blob: f, gif: isGifFile(f), report: false, cancel: function () { finalizeOne(false); } });
               };
               reader.onerror = function () {
                 finalizeOne(false);
@@ -78731,6 +79397,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         var entry = {
 
+          _restoreOrder: options.restoreOrder,
           id: entryId,
 
           image: img,
@@ -78813,9 +79480,28 @@ window.SoapyPanels = window.SoapyPanels || {};
         var initialColorEffect = overrides ? normalizeColorEffect(overrides.colorEffect) : null;
         if (initialColorEffect) entry.colorEffect = initialColorEffect;
 
-        cacheBackgroundHistorySrc(entry.id, entry.src);
+        if (!options.detached) cacheBackgroundHistorySrc(entry.id, entry.src);
 
+        if (img._soapyGifRuntime || img._soapyGifError) {
+          entry.mediaKind = "gif"; entry.mimeType = "image/gif";
+          if (img._soapyGifRuntime) {
+            img._soapyGifAdopted = true;
+            entry.gifRuntime = img._soapyGifRuntime;
+            entry.frameCount = entry.gifRuntime.frameCount;
+            entry.durationMs = entry.gifRuntime.durationMs;
+            entry.gifRuntime.startedAtMs = perfNow();
+            entry.gifRuntime.lastFrameIndex = -1;
+          } else {
+            entry.gifDecodeError = gifErrorText(img._soapyGifError);
+            entry.gifDecodeErrorCode = img._soapyGifError.code || "GIF_UNREADABLE";
+          }
+        }
+        if (options.detached) {
+          updateBackgroundDisplaySource(entry);
+          return entry;
+        }
         state.bg.images.push(entry);
+        if (entry.gifRuntime && entry.frameCount > 1) requestGifPlaybackFrame();
 
         syncGridThemeForBackgrounds(state.bg.images);
 
@@ -78950,9 +79636,10 @@ window.SoapyPanels = window.SoapyPanels || {};
           markBackgroundDirty();
         }
 
-        refreshBackgroundDisplaySources();
+        if (!options.skipBackgroundSources) refreshBackgroundDisplaySources();
 
-        layoutCanvasForZoom();
+        if (!options.skipLayout) layoutCanvasForZoom();
+        requestRulerDraw();
 
         if (!preserveZoom) {
           fitToViewport();
@@ -78966,6 +79653,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function fitToViewport() {
+        if (continuousPages && continuousPages.enabled()) { layoutCanvasForZoom(); return; }
 
         var r = scroller.getBoundingClientRect(),
 
@@ -79102,6 +79790,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           pendingZoomValue = null;
           pendingZoomOpts = null;
           setZoom(nextZ, nextOpts);
+          flushRulerDraw();
         });
       }
 
@@ -79173,6 +79862,14 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (isFinite(viewportH) && viewportH > 0)
           originY = clamp(originY, 0, viewportH);
         if (ENABLE_INTERACTION_PERF_METRICS) perfOriginMs = perfNow() - perfOriginStart;
+
+        if (continuousPages && continuousPages.enabled()) {
+          state.zoom = next;
+          continuousPages.zoomAt(prev, next, originX, originY);
+          bgDomLayerLodDirty = true; requestBackgroundDomSync();
+          updateZoomDisplay(); requestAnchorSyncAll(); scheduleRulerRefresh({skipLayout:true});
+          return;
+        }
 
         var marginsBefore = getCanvasMargins();
 
@@ -79464,6 +80161,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       var scrollbarDragPointerId = null;
       var rangeDragPointerId = null;
       var rangeDragTarget = null;
+      var bubbleRangeEdit = null;
 
       // Cache scroller viewport size so interaction hot paths (zoom/pan) can avoid
       // forcing synchronous style/layout flushes via `clientWidth/Height` reads.
@@ -79500,6 +80198,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function getViewScrollBounds() {
+        if (continuousPages && continuousPages.enabled()) return continuousPages.bounds();
         return { maxLeft: viewScrollMaxLeft, maxTop: viewScrollMaxTop };
       }
 
@@ -79512,11 +80211,13 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function getViewScrollLeft() {
+        if (continuousPages && continuousPages.enabled()) return continuousPages.left();
         if (!scroller) return 0;
         return isTransformCameraActive() ? viewScrollLeft : scroller.scrollLeft;
       }
 
       function getViewScrollTop() {
+        if (continuousPages && continuousPages.enabled()) return continuousPages.top();
         if (!scroller) return 0;
         return isTransformCameraActive() ? viewScrollTop : scroller.scrollTop;
       }
@@ -79554,6 +80255,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function setViewScroll(left, top, options) {
+        if (continuousPages && continuousPages.enabled()) { continuousPages.scroll(left, top, !(options && options.skipRulers), false); return; }
         if (!scroller) return;
 
         var nextL = isFinite(left) ? left : 0;
@@ -80169,129 +80871,6 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       bindCanvasDimensionInput(bgHeightInput, "height");
 
-      function makeProjectFileError(name, message) {
-        var error = new Error(message || name || "Project file error");
-        error.name = name || "Error";
-        return error;
-      }
-
-      function isProjectFileCancelError(error) {
-        return !!error && error.name === "AbortError";
-      }
-
-      function isRecoverableProjectHandleError(error) {
-        if (!error) return false;
-        return ["NotAllowedError", "NotFoundError", "InvalidStateError", "SecurityError"]
-          .indexOf(error.name) !== -1;
-      }
-
-      async function ensureProjectHandleWritable(handle) {
-        if (!handle) throw makeProjectFileError("InvalidStateError", "Missing project handle.");
-        var permissionOptions = { mode: "readwrite" };
-        if (typeof handle.queryPermission === "function") {
-          var permission = await handle.queryPermission(permissionOptions);
-          if (permission === "granted") return;
-          if (typeof handle.requestPermission === "function") {
-            permission = await handle.requestPermission(permissionOptions);
-          }
-          if (permission !== "granted") {
-            throw makeProjectFileError(
-              "NotAllowedError",
-              "Project file write permission was not granted.",
-            );
-          }
-        }
-      }
-
-      async function writeProjectBlobToHandle(handle, blob) {
-        await ensureProjectHandleWritable(handle);
-        if (typeof handle.createWritable !== "function") {
-          throw makeProjectFileError("InvalidStateError", "Project handle is not writable.");
-        }
-        var writable = await handle.createWritable();
-        var completed = false;
-        try {
-          await writable.write(blob);
-          await writable.close();
-          completed = true;
-        } catch (error) {
-          if (!completed && writable && typeof writable.abort === "function") {
-            try {
-              await writable.abort();
-            } catch (_abortError) { }
-          }
-          throw error;
-        }
-      }
-
-      async function saveBlobWithPicker(blob, options) {
-
-        options = options || {};
-
-        var suggestedName = options.suggestedName || "download";
-
-        var types = Array.isArray(options.types) ? options.types : [];
-
-        var excludeAcceptAllOption =
-
-          options.excludeAcceptAllOption !== undefined
-
-            ? options.excludeAcceptAllOption
-
-            : true;
-
-        if (options.handle) {
-          await writeProjectBlobToHandle(options.handle, blob);
-          return { saved: true, handle: options.handle, downloaded: false };
-        }
-
-        if (typeof window !== "undefined" && window.showSaveFilePicker) {
-
-          var handle = await window.showSaveFilePicker({
-
-              suggestedName: suggestedName,
-
-              types: types,
-
-              excludeAcceptAllOption: excludeAcceptAllOption,
-
-          });
-
-          await writeProjectBlobToHandle(handle, blob);
-          return { saved: true, handle: handle, downloaded: false };
-
-        }
-
-        var url = URL.createObjectURL(blob);
-
-        try {
-
-          var a = document.createElement("a");
-
-          a.href = url;
-
-          a.download = suggestedName;
-
-          a.rel = "noopener";
-
-          a.style.display = "none";
-
-          document.body.appendChild(a);
-
-          a.click();
-
-          document.body.removeChild(a);
-
-        } finally {
-
-          URL.revokeObjectURL(url);
-
-        }
-
-        return { saved: true, handle: null, downloaded: true };
-
-      }
-
       var exportJobActive = false;
       var debugExportSaveTargetFactory = null;
       var debugExportWrites = [];
@@ -80453,7 +81032,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           button.classList.toggle("is-locked", locked);
           button.setAttribute("aria-checked", selected ? "true" : "false");
           button.setAttribute("aria-disabled", locked ? "true" : "false");
-          if (locked) button.title = tr("mp4Settings.lockedOption");
+          if (locked) i18n.setAttribute(button, "title", "mp4Settings.lockedOption");
           else button.removeAttribute("title");
           var detail = button.querySelector(".mp4-export-quality-detail");
           if (
@@ -80478,28 +81057,31 @@ window.SoapyPanels = window.SoapyPanels || {};
           button.classList.toggle("is-locked", locked);
           button.setAttribute("aria-checked", selected ? "true" : "false");
           button.setAttribute("aria-disabled", locked ? "true" : "false");
-          if (locked) button.title = tr("mp4Settings.lockedOption");
+          if (locked) i18n.setAttribute(button, "title", "mp4Settings.lockedOption");
           else button.removeAttribute("title");
         });
         if (elements.output) {
-          elements.output.textContent = tr("mp4Settings.outputSummary", {
+          i18n.setText(elements.output, "mp4Settings.outputSummary", {
             width: quality.width,
             height: quality.height,
             fps: quality.fps,
           });
         }
-        if (elements.plusCallout) elements.plusCallout.hidden = hasPlus;
+        Array.prototype.forEach.call(elements.overlay.querySelectorAll(".mp4-export-plus-badge"), function (badge) {
+          badge.hidden = !appCapabilities.storePurchasesEnabled;
+        });
+        if (elements.plusCallout) elements.plusCallout.hidden = !appCapabilities.storePurchasesEnabled || hasPlus;
         if (elements.status) {
           elements.status.hidden = !mp4ExportSettingsState.statusKey;
-          elements.status.textContent = mp4ExportSettingsState.statusKey
+          i18n.bind(elements.status, "textContent", function () { return mp4ExportSettingsState.statusKey
             ? tr(mp4ExportSettingsState.statusKey, mp4ExportSettingsState.statusParams)
-            : "";
+            : ""; });
         }
         if (elements.error) {
           elements.error.hidden = !mp4ExportSettingsState.errorKey;
-          elements.error.textContent = mp4ExportSettingsState.errorKey
+          i18n.bind(elements.error, "textContent", function () { return mp4ExportSettingsState.errorKey
             ? tr(mp4ExportSettingsState.errorKey, mp4ExportSettingsState.errorParams)
-            : "";
+            : ""; });
         }
         if (elements.exportButton) {
           elements.exportButton.disabled =
@@ -80573,11 +81155,13 @@ window.SoapyPanels = window.SoapyPanels || {};
         renderMp4ExportSettings();
       }
 
-      function openMp4ExportSettings() {
+      async function openMp4ExportSettings() {
+        await waitForHistoryRestore();
         if (exportJobActive) {
           alert(tr("exportProgress.busy"));
           return;
         }
+        await getStartupState();
         var preference = readMp4ExportPreference();
         mp4ExportSettingsState.resolutionId = preference.resolutionId;
         mp4ExportSettingsState.fps = preference.fps;
@@ -80586,7 +81170,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         mp4ExportSettingsState.pendingUpgradeChoice = null;
         mp4ExportSettingsState.returnAfterMonetization = false;
         setMp4ExportSettingsError("", null);
-        mp4ExportSettingsState.entitlementPending = !themeEntitlementReady;
+        mp4ExportSettingsState.entitlementPending = appCapabilities.storePurchasesEnabled && !themeEntitlementReady;
         setMp4ExportSettingsStatus(
           mp4ExportSettingsState.entitlementPending ? "mp4Settings.checkingAccess" : "",
           null,
@@ -80640,10 +81224,13 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (mp4ExportSettingsState.busy || mp4ExportSettingsState.entitlementPending) return;
         mp4ExportSettingsState.busy = true;
         setMp4ExportSettingsError("", null);
-        setMp4ExportSettingsStatus("mp4Settings.checkingAccess", null);
+        setMp4ExportSettingsStatus(
+          appCapabilities.storePurchasesEnabled ? "mp4Settings.checkingAccess" : "mp4Settings.checkingSupport",
+          null,
+        );
         renderMp4ExportSettings();
         try {
-          await refreshMonetizationStatus(true);
+          if (appCapabilities.storePurchasesEnabled) await refreshMonetizationStatus(true);
           var quality = resolveCurrentMp4ExportQuality();
           if (quality.dimensionsSupported === false) {
             mp4ExportSettingsState.busy = false;
@@ -80852,13 +81439,12 @@ window.SoapyPanels = window.SoapyPanels || {};
             typeof percent === "number" && isFinite(percent)
               ? Math.max(0, Math.min(1, percent))
               : 0;
-          if (elements.status) elements.status.textContent = tr(phaseKey || "exportProgress.preparing");
+          if (elements.status) i18n.bind(elements.status, "textContent", function () { return tr(phaseKey || "exportProgress.preparing"); });
           if (elements.fill) elements.fill.style.width = Math.round(safePercent * 100) + "%";
           if (elements.detail) {
-            elements.detail.textContent =
-              typeof detailText === "string" && detailText ? detailText : tr("exportProgress.percent", {
+            i18n.bind(elements.detail, "textContent", function () { return typeof detailText === "string" && detailText ? detailText : tr("exportProgress.percent", {
                 percent: Math.round(safePercent * 100),
-              });
+              }); });
           }
         }
 
@@ -80884,7 +81470,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             setCancelable(false);
           },
           fail: function (message) {
-            if (elements.status) elements.status.textContent = message || tr("exportProgress.failed");
+            if (elements.status) i18n.bind(elements.status, "textContent", function () { return message || tr("exportProgress.failed"); });
             if (elements.detail) elements.detail.textContent = "";
             setCancelable(false);
           },
@@ -80973,6 +81559,8 @@ window.SoapyPanels = window.SoapyPanels || {};
             mime: saveOptions.mime,
             extensions: saveOptions.extensions,
             description: saveOptions.description,
+            title: tr("native.exportTitle"),
+            buttonLabel: tr("native.saveButton"),
           });
           if (!nativeResult || nativeResult.canceled) return null;
           if (!nativeResult.targetId) {
@@ -81165,6 +81753,12 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function renderCompositeToCanvas(options) {
+        var steps = compositeRenderSteps(options), result;
+        do { result = steps.next(); } while (!result.done);
+        return result.value;
+      }
+
+      function* compositeRenderSteps(options) {
 
         options = options || {};
 
@@ -81172,20 +81766,28 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           h = state.bg.h,
 
-          out = document.createElement("canvas");
+          out = options.outputCanvas || document.createElement("canvas");
 
-        out.width = w;
+        // Sampling reuses the export compositor at display resolution; exports default to 1:1.
+        var scale = Number(options.renderScale);
+        if (!Number.isFinite(scale) || scale <= 0) scale = 1;
+        var pixelWidth = Math.max(1, (options.preview ? Math.floor : Math.round)(w * scale));
+        var pixelHeight = Math.max(1, (options.preview ? Math.floor : Math.round)(h * scale));
 
-        out.height = h;
+        out.width = pixelWidth;
 
+        out.height = pixelHeight;
+
+        try {
         var c = out.getContext("2d");
 
         setSmoothingMode(c, "high");
+        c.scale(scale, scale);
 
         // Bubble erase-mask compositing for exports (so brush holes reveal what's behind).
         var exportBubbleMaskCanvas = document.createElement("canvas");
-        exportBubbleMaskCanvas.width = w;
-        exportBubbleMaskCanvas.height = h;
+        exportBubbleMaskCanvas.width = pixelWidth;
+        exportBubbleMaskCanvas.height = pixelHeight;
         var exportBubbleMaskCtx = exportBubbleMaskCanvas.getContext("2d");
         setSmoothingMode(exportBubbleMaskCtx, "high");
 
@@ -81217,24 +81819,30 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         applyPaintMask(c, "canvas", state.bg);
 
-        forEachBackgroundEntryBelowPass({ skipDomLayers: false }, function (entry) {
+        var belowEntries = [];
+        forEachBackgroundEntryBelowPass({ skipDomLayers: false }, function (entry) { belowEntries.push(entry); });
+        for (var belowIndex = 0; belowIndex < belowEntries.length; belowIndex++) {
+          var entry = belowEntries[belowIndex];
+          yield entry;
           drawBackgroundEntryOnContext(c, entry, {
-            useDisplaySource: false,
+            useDisplaySource: options.useDisplaySource === true,
             smoothingQuality: "high",
-            renderScale: 1,
+            skipMipmaps: options.preview === true,
+            renderScale: scale,
             mediaTimeMs: options.mediaTimeMs,
             videoFrameSources: options.videoFrameSources,
             colorEffectFrameSources: options.colorEffectFrameSources,
             requireColorEffectFrames: options.requireColorEffectFrames === true,
             skipVideo: options.skipVideo === true,
           });
-        });
+        }
+        yield null;
 
         c.globalAlpha = 1;
 
         var exportBubbleLayerCanvas = document.createElement("canvas");
-        exportBubbleLayerCanvas.width = w;
-        exportBubbleLayerCanvas.height = h;
+        exportBubbleLayerCanvas.width = pixelWidth;
+        exportBubbleLayerCanvas.height = pixelHeight;
         var exportBubbleLayerCtx = exportBubbleLayerCanvas.getContext("2d");
         setSmoothingMode(exportBubbleLayerCtx, "high");
 
@@ -81243,24 +81851,38 @@ window.SoapyPanels = window.SoapyPanels || {};
         exportBubbleLayerCtx.globalAlpha = 1;
         exportBubbleLayerCtx.globalCompositeOperation = "source-over";
 
+        var bubbleBatches = [state.bubbles];
+        if (options.yieldBubbles && state.bubbles.length > 4 && state.bubbles.every(function(bubble){
+          return !isExtraTailBubble(bubble) && collectMerge2ComponentMembers(bubble).length <= 1 &&
+            collectSoloConnectorVisualComponentBubbles(bubble).length <= 1 && collectAttachedExtraTailVisualBubbles(bubble).length <= 1;
+        })) {
+          bubbleBatches=[];
+          for(var batchStart=0;batchStart<state.bubbles.length;batchStart+=4)bubbleBatches.push(state.bubbles.slice(batchStart,batchStart+4));
+        }
         exportBubbleLayerCtx.save();
-        exportBubbleLayerCtx.scale(1, 1);
-        renderBubblesToLayer(exportBubbleLayerCtx, 1, {
+        exportBubbleLayerCtx.scale(scale, scale);
+        for(var batchIndex=0;batchIndex<bubbleBatches.length;batchIndex++) {
+        renderBubblesToLayer(exportBubbleLayerCtx, scale, {
+          bubbles: bubbleBatches[batchIndex],
           maskLayer: { canvas: exportBubbleMaskCanvas, ctx: exportBubbleMaskCtx },
           foregroundLayer: "below",
           bypassConnectorCache: true,
         });
+        if(options.yieldBubbles)yield null;
+        }
         exportBubbleLayerCtx.restore();
 
-        c.drawImage(exportBubbleLayerCanvas, 0, 0);
+        c.drawImage(exportBubbleLayerCanvas, 0, 0, w, h);
 
         for (var bi2 = 0; bi2 < state.bg.images.length; bi2++) {
           var entry2 = state.bg.images[bi2];
           if (!entry2 || entry2.renderAboveBubbles !== true) continue;
+          yield entry2;
           drawBackgroundEntryOnContext(c, entry2, {
-            useDisplaySource: false,
+            useDisplaySource: options.useDisplaySource === true,
             smoothingQuality: "high",
-            renderScale: 1,
+            skipMipmaps: options.preview === true,
+            renderScale: scale,
             mediaTimeMs: options.mediaTimeMs,
             videoFrameSources: options.videoFrameSources,
             colorEffectFrameSources: options.colorEffectFrameSources,
@@ -81269,13 +81891,18 @@ window.SoapyPanels = window.SoapyPanels || {};
           });
         }
 
+        yield null;
         c.save();
         c.scale(1, 1);
-        renderBubblesToLayer(c, 1, {
+        for(var aboveBatch=0;aboveBatch<bubbleBatches.length;aboveBatch++) {
+        renderBubblesToLayer(c, scale, {
+          bubbles: bubbleBatches[aboveBatch],
           maskLayer: { canvas: exportBubbleMaskCanvas, ctx: exportBubbleMaskCtx },
           foregroundLayer: "above",
           bypassConnectorCache: true,
         });
+        if(options.yieldBubbles)yield null;
+        }
         c.restore();
 
 
@@ -81283,18 +81910,19 @@ window.SoapyPanels = window.SoapyPanels || {};
         // We create temporary canvases for the mask and overlay, matching the implementation in renderConnectorTailOutlineOverlay.
 
         var exportConnectorOverlayCanvas = document.createElement("canvas");
-        exportConnectorOverlayCanvas.width = w;
-        exportConnectorOverlayCanvas.height = h;
+        exportConnectorOverlayCanvas.width = pixelWidth;
+        exportConnectorOverlayCanvas.height = pixelHeight;
         var exportConnectorOverlayCtx = exportConnectorOverlayCanvas.getContext("2d");
         setSmoothingMode(exportConnectorOverlayCtx, "high");
 
         var exportConnectorMaskCanvas = document.createElement("canvas");
-        exportConnectorMaskCanvas.width = w;
-        exportConnectorMaskCanvas.height = h;
+        exportConnectorMaskCanvas.width = pixelWidth;
+        exportConnectorMaskCanvas.height = pixelHeight;
         var exportConnectorMaskCtx = exportConnectorMaskCanvas.getContext("2d");
         setSmoothingMode(exportConnectorMaskCtx, "high");
 
-        renderConnectorTailOutlineOverlay(c, 1, {
+        resetContextTransform(c);
+        renderConnectorTailOutlineOverlay(c, scale, {
           overlayCtx: exportConnectorOverlayCtx,
           overlayCanvas: exportConnectorOverlayCanvas,
           maskCtx: exportConnectorMaskCtx,
@@ -81302,7 +81930,12 @@ window.SoapyPanels = window.SoapyPanels || {};
         });
 
         return out;
-
+        } finally {
+          // Release all four compositor scratch stores on success, cancellation or failure.
+          [exportBubbleMaskCanvas, exportBubbleLayerCanvas, exportConnectorOverlayCanvas, exportConnectorMaskCanvas].forEach(function (scratch) {
+            if (scratch) scratch.width = scratch.height = 0;
+          });
+        }
       }
 
       async function canvasToBlob(canvasRef, mime, quality) {
@@ -81489,6 +82122,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (!entry) return null;
         // Retain loaded image/media sources, but detach every editor-mutable mask and property.
         var snapshot = Object.assign({}, entry);
+        if (snapshot.gifRuntime) snapshot.releaseGifExport = snapshot.gifRuntime.retain();
+        try {
         snapshot.eraseMask = cloneMp4ExportValue(entry.eraseMask);
         snapshot.paintMask = cloneMp4ExportValue(entry.paintMask);
         snapshot.colorEffect = cloneColorEffect(entry.colorEffect) || undefined;
@@ -81508,6 +82143,10 @@ window.SoapyPanels = window.SoapyPanels || {};
         delete snapshot._colorEffectDraft;
         delete snapshot._colorEffectDraftActive;
         return snapshot;
+        } catch (error) {
+          if (snapshot.releaseGifExport) snapshot.releaseGifExport();
+          throw error;
+        }
       }
 
       function releaseMp4ExportCompositionColorEffects(compositionState) {
@@ -81516,6 +82155,9 @@ window.SoapyPanels = window.SoapyPanels || {};
             ? compositionState.bg.images
             : [];
         for (var i = 0; i < images.length; i++) {
+          if (images[i] && images[i].releaseGifExport) {
+            images[i].releaseGifExport(); images[i].releaseGifExport = null;
+          }
           var runtime = images[i] && images[i].colorEffectRuntime;
           if (!runtime) continue;
           closeColorEffectBitmap(runtime.fullSource);
@@ -81527,7 +82169,12 @@ window.SoapyPanels = window.SoapyPanels || {};
       async function createMp4ExportCompositionSnapshot() {
         var liveState = state;
         var liveBg = liveState && liveState.bg ? liveState.bg : {};
-        var liveImages = Array.isArray(liveBg.images) ? liveBg.images : [];
+        var preparationPins = [];
+        var liveImages = (Array.isArray(liveBg.images) ? liveBg.images : []).map(function (entry) {
+          var copy = Object.assign({}, entry);
+          if (copy.gifRuntime) preparationPins.push(copy.gifRuntime.retain());
+          return copy;
+        });
         var snapshotState = Object.assign({}, liveState);
         var snapshotImages = [];
         try {
@@ -81538,6 +82185,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         } catch (error) {
           releaseMp4ExportCompositionColorEffects({ bg: { images: snapshotImages } });
           throw error;
+        } finally {
+          preparationPins.forEach(function (release) { release(); });
         }
         snapshotState.bg = Object.assign({}, liveBg, {
           gradient: cloneMp4ExportValue(liveBg.gradient),
@@ -82189,7 +82838,8 @@ window.SoapyPanels = window.SoapyPanels || {};
             closeColorEffectBitmap(transientBitmaps[closeIndex]);
           }
           if (isExportAbortError(error)) throw error;
-          var detail = error && error.message ? error.message : tr("effects.errorProcessing");
+          console.error("Image effect processing failed", error);
+          var detail = tr("effects.errorProcessing");
           throw new Error(tr("effects.errorExport", { error: detail }));
         }
         return {
@@ -82204,6 +82854,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       async function exportComposite(fmt, options) {
+        assertGifExportReady();
 
         options = options || {};
 
@@ -82256,7 +82907,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           mime,
 
-          ext === "jpg" ? "JPEG Image" : "PNG Image",
+          ext === "jpg" ? tr("ui.jpeg_image") : tr("ui.png_image"),
 
           { target: options.target || null, progress: options.progress || null },
 
@@ -82267,6 +82918,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       async function exportGif(options) {
+        assertGifExportReady();
 
         options = options || {};
 
@@ -82309,7 +82961,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           };
         }
 
-        await saveExportBlob(blob, "gif", "image/gif", "GIF Image", {
+        await saveExportBlob(blob, "gif", "image/gif", tr("ui.gif_image"), {
           target: options.target || null,
           progress: options.progress || null,
         });
@@ -82319,6 +82971,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       async function exportMp4(options) {
+        assertGifExportReady();
 
         options = options || {};
 
@@ -82456,7 +83109,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           return;
         }
 
-        await saveExportBlob(blob, "mp4", "video/mp4", "MP4 Video", {
+        await saveExportBlob(blob, "mp4", "video/mp4", tr("ui.mp4_video"), {
           target: options.target || null,
           progress: options.progress || null,
         });
@@ -82471,14 +83124,16 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function getExportMenuSaveOptions(kind) {
-        if (kind === "png") return getExportSaveOptions("png", "image/png", "PNG Image");
-        if (kind === "jpg") return getExportSaveOptions("jpg", "image/jpeg", "JPEG Image");
-        if (kind === "gif") return getExportSaveOptions("gif", "image/gif", "GIF Image");
-        if (kind === "mp4") return getExportSaveOptions("mp4", "video/mp4", "MP4 Video");
-        return getExportSaveOptions("png", "image/png", "PNG Image");
+        if (kind === "png") return getExportSaveOptions("png", "image/png", tr("ui.png_image"));
+        if (kind === "jpg") return getExportSaveOptions("jpg", "image/jpeg", tr("ui.jpeg_image"));
+        if (kind === "gif") return getExportSaveOptions("gif", "image/gif", tr("ui.gif_image"));
+        if (kind === "mp4") return getExportSaveOptions("mp4", "video/mp4", tr("ui.mp4_video"));
+        return getExportSaveOptions("png", "image/png", tr("ui.png_image"));
       }
 
       async function runExportCommand(kind, task) {
+        await waitForHistoryRestore();
+        if (pageStore && pageStore.isBusy()) return;
         if (exportJobActive) {
           alert(tr("exportProgress.busy"));
           return;
@@ -82487,6 +83142,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         var target = null;
         var progress = null;
         try {
+          assertGifExportReady();
           target = await chooseExportSaveTarget(getExportMenuSaveOptions(kind));
           if (!target) return;
           progress = createExportProgressController({
@@ -82507,6 +83163,7 @@ window.SoapyPanels = window.SoapyPanels || {};
               await waitMs(350).catch(function () { });
             }
           } else {
+            console.error("Export failed", error);
             var message =
               isMp4ExportDimensionError(error)
                 ? tr(
@@ -82516,7 +83173,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                 : isMp4ExportPlusRequiredError(error)
                   ? tr("mp4Settings.plusRequired")
                   : error && error.message && error.message.indexOf("showSaveFilePicker") === -1
-                    ? error.message
+                    ? tr("errors.generic")
                     : tr("exportProgress.failed");
             if (progress) {
               progress.fail(message);
@@ -82531,351 +83188,44 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
       }
 
-      async function createProjectBlob() {
-        var backgroundImages = [];
-
-        for (var bi = 0; bi < state.bg.images.length; bi++) {
-
-          var entry = state.bg.images[bi];
-
-          if (!entry) continue;
-          if (isVideoBackground(entry)) continue;
-
-          var serializedSrc = null;
-          var rawSrc = typeof entry.src === "string" && entry.src ? entry.src : null;
-
-          // Project files must be self-contained: persist as data: URLs.
-          if (rawSrc) {
-            if (rawSrc.indexOf("data:") === 0) {
-              serializedSrc = rawSrc;
-            } else if (isGifBackground(entry)) {
-              serializedSrc = await sourceToDataUrlAsync(rawSrc);
-              if (!serializedSrc && rawSrc.indexOf("blob:") !== 0) {
-                serializedSrc = rawSrc;
-              }
-            } else if (rawSrc.indexOf("blob:") !== 0) {
-              // Keep non-blob sources (e.g. sticker refs) as-is.
-              serializedSrc = rawSrc;
-            }
-          }
-
-          // If this background came from a local file, we keep the original bytes in a Blob cache.
-          // This avoids holding megabyte-sized base64 strings in memory while editing, but still
-          // lets us embed the image when saving.
-          if (!serializedSrc && entry.id != null) {
-            var cachedBlob = bgSourceBlobCache[String(entry.id)];
-            if (cachedBlob) {
-              serializedSrc = await blobToDataUrlAsync(cachedBlob);
-            }
-          }
-
-          if (!serializedSrc && entry.image) {
-
-            serializedSrc = (function (img, width, height) {
-
-              try {
-
-                var c = document.createElement("canvas");
-
-                c.width = width || img.naturalWidth || img.width || 0;
-
-                c.height = height || img.naturalHeight || img.height || 0;
-
-                if (!c.width || !c.height) return null;
-
-                c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-
-                return c.toDataURL("image/png");
-
-              } catch (_err) {
-
-                return null;
-
-              }
-
-            })(entry.image, entry.naturalWidth, entry.naturalHeight);
-
-          }
-
-          backgroundImages.push({
-
-            id: entry.id,
-
-            src: serializedSrc,
-
-            name: typeof entry.name === "string" ? entry.name : null,
-
-            naturalWidth: entry.naturalWidth,
-
-            naturalHeight: entry.naturalHeight,
-
-            width: entry.width,
-
-            height: entry.height,
-
-            x: entry.x,
-
-            y: entry.y,
-
-            opacity: entry.opacity,
-
-            rot: typeof entry.rot === "number" && isFinite(entry.rot) ? entry.rot : 0,
-
-            isSticker: entry.isSticker === true,
-
-            stickerId: typeof entry.stickerId === "string" ? entry.stickerId : null,
-
-            flipX: entry.flipX === true ? true : undefined,
-
-            mediaKind: entry.mediaKind === "gif" ? "gif" : undefined,
-
-            mimeType: typeof entry.mimeType === "string" ? entry.mimeType : undefined,
-
-            frameCount: isFinite(entry.frameCount) ? entry.frameCount : undefined,
-
-            durationMs: isFinite(entry.durationMs) ? entry.durationMs : undefined,
-
-            colorEffect:
-              cloneColorEffect(entry.colorEffect) || undefined,
-
-            renderAboveBubbles: entry.renderAboveBubbles === true,
-
-            eraseMask: entry.eraseMask ? normalizeEraseMask(entry.eraseMask) : { strokes: [] },
-
-            paintMask: entry.paintMask ? normalizePaintMask(entry.paintMask) : { strokes: [] },
-
-          });
-
-        }
-
-        var legacyBackground = backgroundImages.length ? backgroundImages[0].src : null;
-
-        var data = {
-
-          bg: {
-
-            color: state.bg.color,
-
-            opacity: state.bg.opacity,
-
-            w: state.bg.w,
-
-            h: state.bg.h,
-
-            gradient: state.bg.gradient,
-
-            paintMask: state.bg.paintMask ? normalizePaintMask(state.bg.paintMask) : { strokes: [] },
-
-            images: backgroundImages,
-
-            image: legacyBackground,
-
-          },
-
-          bubbles: state.bubbles,
-
-          savedStyles: state.savedStyles,
-
-        };
-
-        return new Blob([JSON.stringify(data)], {
-
-          type: projectFileContract.mimeType,
-
-        });
-
-      }
-
-      function getProjectSavePickerOptions() {
-        var projectSaveAccept = {};
-        projectSaveAccept[projectFileContract.mimeType] = [
-          projectFileContract.preferredExtension,
-        ];
-        return {
-          suggestedName: projectFileContract.suggestedName,
-          types: [
-            {
-              description: "Soapy Panels Project",
-              accept: projectSaveAccept,
-            },
-          ],
-          excludeAcceptAllOption: true,
-        };
-      }
-
-      var projectSaveActive = false;
-
-      function setProjectSaveActive(active) {
-        projectSaveActive = !!active;
-        var saveButton = $("#mi-save");
-        var saveAsButton = $("#mi-save-as");
-        if (saveButton) saveButton.disabled = projectSaveActive;
-        if (saveAsButton) saveAsButton.disabled = projectSaveActive;
-      }
-
-      function reportProjectSaveFailure(error) {
-        try {
-          console.error("Project save failed", error);
-        } catch (_consoleError) { }
-        alert(tr("projectSave.failed"));
-      }
-
-      async function saveProjectDocument(options) {
-        options = options || {};
-        if (projectSaveActive) return false;
-        if (!projectFileContract) throw new Error("Project file contract is unavailable.");
-
-        setProjectSaveActive(true);
-        try {
-          if (!(await confirmSaveWithoutSessionVideos())) return false;
-
-          var blob = await createProjectBlob();
-          var forcePicker = options.saveAs === true;
-          var existingHandle = forcePicker ? null : state.fileHandles.project;
-          var pickerOptions = getProjectSavePickerOptions();
-          var result = null;
-
-          try {
-            result = await saveBlobWithPicker(
-              blob,
-              Object.assign({}, pickerOptions, { handle: existingHandle }),
-            );
-          } catch (error) {
-            if (isProjectFileCancelError(error)) return false;
-            if (existingHandle && isRecoverableProjectHandleError(error)) {
-              state.fileHandles.project = null;
-              try {
-                result = await saveBlobWithPicker(blob, pickerOptions);
-              } catch (replacementError) {
-                if (isProjectFileCancelError(replacementError)) return false;
-                reportProjectSaveFailure(replacementError);
-                return false;
-              }
-            } else {
-              reportProjectSaveFailure(error);
-              return false;
-            }
-          }
-
-          if (!result || result.saved !== true) return false;
-          state.fileHandles.project = result.downloaded ? null : result.handle;
-          markProjectSaved();
-          return true;
-        } finally {
-          setProjectSaveActive(false);
-        }
-      }
-
-      function saveProject() {
-        return saveProjectDocument({ saveAs: false });
-      }
-
-      function saveProjectAs() {
-        return saveProjectDocument({ saveAs: true });
-      }
-
-      function getProjectOpenPickerOptions() {
-        var projectOpenAccept = {};
-        projectOpenAccept[projectFileContract.mimeType] = [
-          projectFileContract.preferredExtension,
-        ].concat(projectFileContract.legacyExtensions);
-        return {
-          multiple: false,
-          types: [
-            {
-              description: "Soapy Panels Project",
-              accept: projectOpenAccept,
-            },
-          ],
-          excludeAcceptAllOption: true,
-        };
-      }
-
-      function readProjectFileTextUnchecked(file) {
-        if (file && typeof file.text === "function") return file.text();
-        return new Promise(function (resolve, reject) {
-          var reader = new FileReader();
-          reader.onload = function () { resolve(reader.result); };
-          reader.onerror = function () {
-            reject(reader.error || new Error("Failed to read project file."));
-          };
-          reader.readAsText(file);
-        });
-      }
-
-      async function restoreSelectedProjectFile(file, handle) {
-        try {
-          if (
-            !projectValidation ||
-            typeof projectValidation.readAndValidateProjectFile !== "function"
-          ) {
-            throw new Error("Project validation is unavailable.");
-          }
-          var projectData = await projectValidation.readAndValidateProjectFile(
-            file,
-            readProjectFileTextUnchecked,
-          );
-          if (!(await confirmDiscardUnsavedChanges("open"))) return false;
-          restoreProject(projectData, true, {
-            markSaved: true,
-            onComplete: function () {
-              state.fileHandles.project = handle || null;
-            },
-          });
-          return true;
-        } catch (error) {
-          try {
-            console.error("Project open failed", error);
-          } catch (_consoleError) { }
-          var errorKey = "projectOpen.invalid";
-          if (error && error.code === "PROJECT_TOO_LARGE") {
-            errorKey = "projectOpen.tooLarge";
-          } else if (error && error.code === "PROJECT_TOO_COMPLEX") {
-            errorKey = "projectOpen.tooComplex";
-          } else if (error && error.code === "PROJECT_UNSAFE_CANVAS") {
-            errorKey = "projectOpen.unsafeCanvas";
-          }
-          alert(tr(errorKey));
-          return false;
-        }
-      }
-
-      function openProjectWithInput() {
-        var input = document.createElement("input");
-        input.type = "file";
-        input.accept = [projectFileContract.preferredExtension]
-          .concat(projectFileContract.legacyExtensions)
-          .concat(projectFileContract.mimeType)
-          .join(",");
-        input.onchange = function () {
-          var file = input.files[0];
-          if (file) restoreSelectedProjectFile(file, null);
-        };
-        input.click();
-      }
-
-      async function openProject() {
-        if (!projectFileContract) throw new Error("Project file contract is unavailable.");
-
-        if (typeof window !== "undefined" && typeof window.showOpenFilePicker === "function") {
-          try {
-            var handles = await window.showOpenFilePicker(getProjectOpenPickerOptions());
-            var handle = Array.isArray(handles) ? handles[0] : null;
-            if (!handle) return;
-            var file = await handle.getFile();
-            await restoreSelectedProjectFile(file, handle);
-          } catch (error) {
-            if (isProjectFileCancelError(error)) return;
-            try {
-              console.error("Project picker failed", error);
-            } catch (_consoleError) { }
-            alert("Invalid project file");
-          }
-          return;
-        }
-
-        openProjectWithInput();
-      }
+      var activePageSnapshots = window.SoapyPanels.project.snapshots.createSnapshots({
+        document: document,
+        getState: function () { return state; }, normalizePaintMask: normalizePaintMask,
+        serializeBackgroundImages: serializeBackgroundImages,
+        getBlob: function (id) { return bgSourceBlobCache[String(id)]; },
+        sourceToDataUrl: sourceToDataUrlAsync, blobToDataUrl: blobToDataUrlAsync,
+        mimeType: projectFileContract.mimeType
+      });
+      var pageStore = null, pageSnapshots = null, pageTabsUI = null;
+      var continuousPages = null, pagePreviews = null, pagePreviewEffects = null;
+      var continuousMediaVisible = true, continuousPausedVideos = new Map();
+      var projectSnapshots = {
+        takeProjectSnapshot: function () { return pageSnapshots ? pageSnapshots.takeProjectSnapshot() : activePageSnapshots.takeProjectSnapshot(); },
+        equals: function (a, b) { return pageSnapshots ? pageSnapshots.equals(a, b) : a === b; },
+        capture: function () { return pageSnapshots ? pageSnapshots.capture() : activePageSnapshots.capture(); },
+        toBlob: function (capture) { return pageSnapshots ? pageSnapshots.toBlob(capture) : activePageSnapshots.toBlob(capture); }
+      };
+      function createProjectBlob() { return projectSnapshots.toBlob(projectSnapshots.capture()); }
+
+      var documentOperations = window.SoapyPanels.project.document.createDocumentOperations({
+        state: state, $: $, tr: tr, alert: window.alert.bind(window), window: window, document: document,
+        projectFileContract: projectFileContract, createProjectBlob: createProjectBlob,
+        confirmSaveWithoutSessionVideos: confirmSaveWithoutSessionVideos,
+        markProjectSaved: markProjectSaved, projectValidation: projectValidation,
+        confirmDiscardUnsavedChanges: confirmDiscardUnsavedChanges, restoreProject: restoreProject,
+        captureProject: function () { return projectLifecycle.capture(); },
+        encodeProject: function (capture) { return projectSnapshots.toBlob(capture.content); },
+        onSaved: function (capture, result) { return projectLifecycle.saved(capture, result.handle && result.handle.name); },
+        isTransitioning: function () { return !!(pageStore && pageStore.isBusy()) || projectLifecycle.isTransitioning() || !!(projectRecoveryUI && projectRecoveryUI.isLocked()); },
+        isCurrentCapture: function (capture) { return capture.generation === projectLifecycle.identity().generation; },
+        beginTransition: function () { projectLifecycle.setTransitioning(true); },
+        endTransition: function () { projectLifecycle.setTransitioning(false); },
+        onOpened: function (name) { return projectLifecycle.replace(name); }
+      });
+      async function saveProject() { await waitForHistoryRestore(); return documentOperations.saveProject(); }
+      async function saveProjectAs() { await waitForHistoryRestore(); return documentOperations.saveProjectAs(); }
+      async function openProject() { await waitForHistoryRestore(); return documentOperations.openProject(); }
+      function restoreSelectedProjectFile(file, handle) { return documentOperations.restoreSelectedProjectFile(file, handle); }
 
       function sanitizeBubbles(bubbles) {
 
@@ -82913,6 +83263,20 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function restoreProject(d, resetHistory, options) {
+        options = options || {};
+        if (pageStore && resetHistory !== false) {
+          projectValidation.validateProjectData(d);
+          pageStore.replace(d, options).then(function () {
+            if (options.markSaved) markProjectSaved();
+            if (options.onComplete) options.onComplete();
+          }).catch(function (error) { console.error(error); if (options.onError) options.onError(error); });
+          return;
+        }
+        return restorePage(d, resetHistory, options);
+      }
+      function restorePage(d, resetHistory, options) {
+        cancelColorInteractionsForProjectReplacement();
+        clearBubbleAlignment();
 
         if (imageEffectsEditorState.entryId) closeImageEffectsEditor(true);
 
@@ -82979,9 +83343,9 @@ window.SoapyPanels = window.SoapyPanels || {};
           state.selectedId = (state.bubbles[0] && state.bubbles[0].id) || null;
         }
 
-        state.savedStyles = Array.isArray(d.savedStyles) ? d.savedStyles : [];
+        if (!isHistoryRestore || options.documentReplace) state.savedStyles = Array.isArray(d.savedStyles) ? d.savedStyles : [];
 
-        persistSavedStylesToStorage(state.savedStyles);
+        if (!options.pageSwitch) persistSavedStylesToStorage(state.savedStyles);
 
         state.bg.color = (d.bg && d.bg.color) || "#000";
 
@@ -83001,16 +83365,20 @@ window.SoapyPanels = window.SoapyPanels || {};
         state.bg.h = h;
 
         // Release any DOM layers / mipmap blob URLs from the previous project before clearing.
-        if (Array.isArray(state.bg.images)) {
+        if (!options.preparedHistory && Array.isArray(state.bg.images)) {
           for (var oldImgIdx = 0; oldImgIdx < state.bg.images.length; oldImgIdx++) {
             releaseBackgroundEntryResources(state.bg.images[oldImgIdx]);
           }
         }
-        state.bg.images = [];
+        if (!options.preparedHistory) {
+          cancelGuardedMediaLoads();
+          state.bg.images = [];
+        }
 
         // On full project loads, drop any cached File blobs from the previous project.
         // (Undo/redo restores rely on caches, so only clear when resetting history.)
-        if (resetHistory) {
+        if (resetHistory || options.documentReplace) {
+          bgHistorySrcCache = Object.create(null);
           bgSourceBlobCache = Object.create(null);
           bgVideoBlobCache = Object.create(null);
         }
@@ -83057,7 +83425,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         var pendingImages = serializedImages.length;
 
-        var addedImages = false;
+        var addedImages = options.preparedHistory && state.bg.images.length > 0;
 
         function finalizeRestore() {
 
@@ -83078,7 +83446,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             ensureSelectedBackgroundImage();
           }
 
-          refreshSavedStyleControls();
+          if (!options.pageSwitch) refreshSavedStyleControls();
 
           updatePanels({
             force: isHistoryRestore,
@@ -83102,15 +83470,19 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
 
         function finishBackgroundRestore() {
+          if (!options.preparedHistory) state.bg.images.sort(function (a, b) { return a._restoreOrder - b._restoreOrder; });
+          state.bg.images.forEach(function (entry) { delete entry._restoreOrder; });
 
           resizeCanvasToBackground({
+            skipBackgroundSources: options.preparedHistory,
+            skipLayout: options.pageSwitch && continuousPages.enabled(),
             preserveZoom: options.preserveZoom === true,
             preserveScroll: options.preserveScroll === true,
           });
 
-          draw();
+          if (!options.pageSwitch) draw();
 
-          if (!options.skipDropHintUpdate) {
+          if (addedImages || !options.skipDropHintUpdate) {
 
             setDropHintVisibility(addedImages ? "hide" : "idle");
 
@@ -83127,19 +83499,22 @@ window.SoapyPanels = window.SoapyPanels || {};
               options.selectedBgImageId !== "" ? String(options.selectedBgImageId) : null;
           }
 
-          if (typeof warmUpDragProxies === "function") warmUpDragProxies();
+          if (!options.pageSwitch && typeof warmUpDragProxies === "function") warmUpDragProxies();
 
           finalizeRestore();
           if (options && options.markSaved) markProjectSaved();
           if (typeof options.onComplete === "function") options.onComplete();
+          if (projectLifecycle && isHistoryRestore && !(pageStore && pageStore.isBusy())) projectLifecycle.observe();
 
         }
+
+        if (options.preparedHistory) { finishBackgroundRestore(); return; }
 
         if (pendingImages) {
 
           for (var pi = 0; pi < serializedImages.length; pi++) {
 
-            (function (info) {
+            (function (info, restoreOrder) {
 
               var src = info && typeof info.src === "string" ? info.src : null;
 
@@ -83191,7 +83566,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
               if (restoreIsSticker) {
                 manifestStickerEntry = resolveStickerEntryReference(restoreStickerId, src);
-                if (manifestStickerEntry && manifestStickerEntry.src) {
+                if (manifestStickerEntry && manifestStickerEntry.src && !/^(data:|blob:)/i.test(src)) {
                   runtimeSrc = manifestStickerEntry.src;
                 }
               }
@@ -83294,6 +83669,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                     skipDropHint: true,
                     skipStatusUpdate: true,
                     deferCommit: true,
+                  restoreOrder: restoreOrder,
                   });
 
                   if (!entry) {
@@ -83346,15 +83722,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                 return;
               }
 
-              // Project files store backgrounds as data: URLs. Convert to blob: URLs at runtime to
-              // avoid keeping megabyte-sized base64 strings in JS memory (smoother zoom/pan).
-              if (runtimeSrc && typeof runtimeSrc === "string" && runtimeSrc.indexOf("data:") === 0) {
-                var converted = tryCreateObjectUrlFromDataUrl(runtimeSrc);
-                runtimeSrc = converted.url;
-                cachedBlob = converted.blob;
-                usedObjectUrl = !!converted.isBlobUrl;
-              }
-
+              cachedBlob = info && info.id != null ? bgSourceBlobCache[String(info.id)] || null : null;
               var img = new Image();
               if ("decoding" in img) img.decoding = "async";
 
@@ -83377,11 +83745,11 @@ window.SoapyPanels = window.SoapyPanels || {};
 
                     naturalWidth:
 
-                      info && isFinite(info.naturalWidth) ? info.naturalWidth : undefined,
+                      info && isFinite(info.naturalWidth) && info.naturalWidth > 0 ? info.naturalWidth : undefined,
 
                     naturalHeight:
 
-                      info && isFinite(info.naturalHeight) ? info.naturalHeight : undefined,
+                      info && isFinite(info.naturalHeight) && info.naturalHeight > 0 ? info.naturalHeight : undefined,
 
                     opacity:
 
@@ -83485,6 +83853,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                   skipStatusUpdate: true,
 
                   deferCommit: true,
+                  restoreOrder: restoreOrder,
 
                 });
 
@@ -83523,9 +83892,11 @@ window.SoapyPanels = window.SoapyPanels || {};
 
               };
 
-              img.src = runtimeSrc;
+              loadGuardedMediaImage(img, runtimeSrc, function (image) { img = image; }, {
+                blob: cachedBlob, gif: restoreIsGif, placeholder: true, name: info && info.name,
+              });
 
-            })(serializedImages[pi]);
+            })(serializedImages[pi], pi);
 
           }
 
@@ -84100,6 +84471,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (canonicalFontValue && canonicalFontValue !== b.font) b.font = canonicalFontValue;
         }
 
+        arrowGeometry.normalizeFields(b);
         normalizeBubbleOutlineFields(b);
 
         if (typeof b.renderAboveStickers !== "boolean") b.renderAboveStickers = false;
@@ -85057,6 +85429,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             el.setPointerCapture(e.pointerId);
 
             activeAnchorMovePointerId = e.pointerId;
+            beginBubbleAlignment(b, moveMembers, e, function (event) { handleAnchorPointerMove(event); });
 
 
           }
@@ -85183,6 +85556,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
               }
 
+              if (!canResizeArrow(bb, Math.max(40, w), Math.max(40, h))) return;
               bb.w = Math.max(40, w);
 
               bb.h = Math.max(40, h);
@@ -85501,6 +85875,8 @@ window.SoapyPanels = window.SoapyPanels || {};
             dxC = dx / d.sx,
 
             dyC = dy / d.sy;
+          var alignedAnchorMove = resolveBubbleAlignment(dxC, dyC, e);
+          dxC = alignedAnchorMove.dx; dyC = alignedAnchorMove.dy;
 
           var renderScale = getRenderScaleValue();
           var moveMembers =
@@ -85577,6 +85953,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         });
 
         function endAP(e) {
+          clearBubbleAlignment(e.pointerId);
 
           var shouldRefreshPanels = false;
           var hadFastDragCache = dragStageCacheValid;
@@ -85659,6 +86036,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         el.addEventListener("pointerup", endAP);
 
         el.addEventListener("pointercancel", endAP);
+        el.addEventListener("lostpointercapture", endAP);
 
         var wrap = document.createElement("div");
 
@@ -85670,7 +86048,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         textHandle.setAttribute("role", "button");
 
-        textHandle.setAttribute("aria-label", "Drag text on canvas");
+        i18n.setAttribute(textHandle, "aria-label", "ui.drag_text_on_canvas");
 
         textHandle.addEventListener("pointerdown", function (ev) {
 
@@ -86371,7 +86749,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         textRotBtn.setAttribute("role", "button");
 
-        textRotBtn.setAttribute("aria-label", "Rotate text on canvas");
+        i18n.setAttribute(textRotBtn, "aria-label", "ui.rotate_text_on_canvas");
 
         textRotBtn.addEventListener("pointerdown", function (ev) {
 
@@ -86471,9 +86849,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         textOutlineTailBaseBtn.setAttribute("role", "button");
 
-        textOutlineTailBaseBtn.setAttribute("aria-label", "Move mini tail base");
+        i18n.setAttribute(textOutlineTailBaseBtn, "aria-label", "ui.move_mini_tail_base");
 
-        textOutlineTailBaseBtn.title = "Move mini tail base";
+        i18n.setAttribute(textOutlineTailBaseBtn, "title", "ui.move_mini_tail_base");
 
         textOutlineTailBaseBtn.style.visibility = "hidden";
 
@@ -86483,9 +86861,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         textOutlineTailTipBtn.setAttribute("role", "button");
 
-        textOutlineTailTipBtn.setAttribute("aria-label", "Move mini tail tip");
+        i18n.setAttribute(textOutlineTailTipBtn, "aria-label", "ui.move_mini_tail_tip");
 
-        textOutlineTailTipBtn.title = "Move mini tail tip";
+        i18n.setAttribute(textOutlineTailTipBtn, "title", "ui.move_mini_tail_tip");
 
         textOutlineTailTipBtn.style.visibility = "hidden";
 
@@ -86919,6 +87297,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             }
 
+            if (!canResizeArrow(bb, Math.max(40, w), Math.max(40, h))) return;
             bb.w = Math.max(40, w);
 
             bb.h = Math.max(40, h);
@@ -87015,11 +87394,11 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         cornerRadiusBtn.setAttribute("role", "button");
 
-        cornerRadiusBtn.setAttribute("aria-label", "Adjust corner curvature");
+        i18n.setAttribute(cornerRadiusBtn, "aria-label", "ui.adjust_corner_curvature");
 
         cornerRadiusBtn.setAttribute("aria-hidden", "true");
 
-        cornerRadiusBtn.title = "Adjust corner curvature";
+        i18n.setAttribute(cornerRadiusBtn, "title", "ui.adjust_corner_curvature");
 
         cornerRadiusBtn.style.visibility = "hidden";
 
@@ -87444,6 +87823,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
               }
 
+              if (!canResizeArrow(bb, Math.max(40, w), Math.max(40, h))) return;
               bb.w = w;
 
               bb.h = h;
@@ -87769,10 +88149,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           }
 
-          tipBtn.title =
-            b.tail && b.tail.style === "connector" && !b.tail.connectorSolo
-              ? "Move tail end"
-              : "Move tail tip";
+          i18n.bind(tipBtn, "title", function () { return b.tail && b.tail.style === "connector" && !b.tail.connectorSolo ? tr("ui.move_tail_end") : tr("ui.move_tail_tip"); });
 
           tipBtn.style.left = pct(tip.x, x, w) + "%";
 
@@ -87919,7 +88296,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         tipBtn.className = "tail-btn tail-tip-btn";
 
-        tipBtn.title = "Move tail tip";
+        i18n.setAttribute(tipBtn, "title", "ui.move_tail_tip");
 
         tipBtn.addEventListener("pointerdown", function (ev) {
 
@@ -88176,7 +88553,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         baseBtn.className = "tail-btn tail-base-btn";
 
-        baseBtn.title = "Move tail base";
+        i18n.setAttribute(baseBtn, "title", "ui.move_tail_base");
 
         baseBtn.addEventListener("pointerdown", function (ev) {
 
@@ -88433,7 +88810,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         soloMoveBtn.className = "tail-btn tail-solo-move-btn";
 
-        soloMoveBtn.title = "Move extra tail";
+        i18n.setAttribute(soloMoveBtn, "title", "ui.move_extra_tail");
 
         soloMoveBtn.addEventListener("pointerdown", function (ev) {
 
@@ -88658,7 +89035,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         widthBtnLeft.className = "tail-btn tail-width-btn";
 
-        widthBtnLeft.title = "Adjust tail width (left)";
+        i18n.setAttribute(widthBtnLeft, "title", "ui.adjust_tail_width_left");
 
         widthBtnLeft.addEventListener("pointerdown", function (ev) {
 
@@ -89043,7 +89420,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         widthBtnR.className = "tail-btn tail-width-btn";
 
-        widthBtnR.title = "Adjust tail width (right)";
+        i18n.setAttribute(widthBtnR, "title", "ui.adjust_tail_width_right");
 
         widthBtnR.addEventListener("pointerdown", function (ev) {
 
@@ -89432,7 +89809,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         targetWidthBtnLeft.className =
           "tail-btn tail-width-btn tail-target-width-btn";
 
-        targetWidthBtnLeft.title = tr("tail.adjustConnectorTargetWidth");
+        i18n.setAttribute(targetWidthBtnLeft, "title", "tail.adjustConnectorTargetWidth");
 
         targetWidthBtnLeft.setAttribute("data-end-side", "left");
 
@@ -89441,7 +89818,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         targetWidthBtnR.className =
           "tail-btn tail-width-btn tail-target-width-btn";
 
-        targetWidthBtnR.title = tr("tail.adjustConnectorTargetWidth");
+        i18n.setAttribute(targetWidthBtnR, "title", "tail.adjustConnectorTargetWidth");
 
         targetWidthBtnR.setAttribute("data-end-side", "right");
 
@@ -89611,7 +89988,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           node.setAttribute("data-cloud-tail-dot", String(index + 1));
 
-          node.title = "Move thought tail dot " + (index + 1);
+          i18n.setAttribute(node, "title", "ui.move_thought_tail_dot_number", { number: index + 1 });
 
           node.style.visibility = "hidden";
 
@@ -89870,12 +90247,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             " tail-curve-btn--dynamic";
           node.setAttribute("data-curve-point-id", pointId);
           node.setAttribute("data-curve-side", sideCode);
-          node.title =
-            sideCode === "B"
-              ? "Adjust tail curvature (both sides)"
-              : sideCode === "L"
-                ? "Adjust tail curvature (left)"
-                : "Adjust tail curvature (right)";
+          i18n.bind(node, "title", function () { return sideCode === "B" ? tr("ui.adjust_tail_curvature_both_sides") : sideCode === "L" ? tr("ui.adjust_tail_curvature_left") : tr("ui.adjust_tail_curvature_right"); });
           node.style.visibility = "hidden";
 
           node.addEventListener("pointerdown", function (ev) {
@@ -90135,7 +90507,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
               btn.className = "spike-btn";
 
-              btn.title = "Move spike tip #" + (si + 1);
+              i18n.setAttribute(btn, "title", "ui.move_spike_tip_number", { number: si + 1 });
 
               btn.addEventListener("pointerdown", function (ev) {
 
@@ -90917,10 +91289,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
             }
 
-            rec.tailTipBtn.title =
-              b.tail && b.tail.style === "connector" && !b.tail.connectorSolo
-                ? "Move tail end"
-                : "Move tail tip";
+            i18n.setAttribute(rec.tailTipBtn, "title", b.tail && b.tail.style === "connector" && !b.tail.connectorSolo ? "ui.move_tail_end" : "ui.move_tail_tip");
 
             rec.tailTipBtn.style.left = pct(tip.x, x, w);
 
@@ -91201,7 +91570,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
                   node.setAttribute("data-surface", surface || "unknown");
 
-                  node.title = "Speech tail base endpoint: " + (surface || "unknown");
+                  i18n.setAttribute(node, "title", "ui.speech_tail_base_endpoint_value0", { value0: surface || "unknown" });
 
                   node.style.visibility = "visible";
 
@@ -91236,8 +91605,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                   surfaceInfo.baseSurfaceDisplayPair || "unknown",
                 );
 
-                rec.speechTailSurfacePairIndicator.title =
-                  "Speech tail base surface pair: " + (surfaceInfo.baseSurfacePair || "unknown");
+                i18n.setAttribute(rec.speechTailSurfacePairIndicator, "title", "ui.speech_tail_base_surface_pair_value0", { value0: surfaceInfo.baseSurfacePair || "unknown" });
 
                 rec.speechTailSurfacePairIndicator.style.visibility = "visible";
 
@@ -91426,7 +91794,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
                     btn.className = "spike-btn";
 
-                    btn.title = "Move spike tip #" + (si + 1);
+                    i18n.setAttribute(btn, "title", "ui.move_spike_tip_number", { number: si + 1 });
 
                     btn.addEventListener("pointerdown", function (ev) {
 
@@ -91775,8 +92143,9 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (options && options.skipVideo === true && isVideoBackground(entry)) return;
 
         var useDisplay = options && options.useDisplaySource === true;
+        var staticSticker = isStickerBackground(entry) && !isGifBackground(entry) && !isVideoBackground(entry);
         var smoothing =
-          options && options.smoothingQuality === "high" ? "high" : "low";
+          staticSticker || (options && options.smoothingQuality === "high") ? "high" : "low";
 
         var source = null;
         var animatedFrame = isAnimatedColorEffectEntry(entry)
@@ -91814,6 +92183,12 @@ window.SoapyPanels = window.SoapyPanels || {};
             : getReadyColorEffectSource(entry, true) || entry.image;
         }
 
+        // Reduced previews never replace the sticker's original image. Keep
+        // effect previews in their existing generation-checked pipeline.
+        if (staticSticker && (entry._colorEffectCompareOriginal === true || !getEffectiveColorEffect(entry))) {
+          source = entry.image || source;
+        }
+
         if (!source) return;
 
         var baseImage = entry.image || source;
@@ -91842,7 +92217,16 @@ window.SoapyPanels = window.SoapyPanels || {};
             : 1;
 
         var sourceSize = getSourceSize(source);
-        if (sourceSize.w > 0 && sourceSize.h > 0) {
+        if (staticSticker && useDisplay) {
+          var stickerScale = stickerPreviewPolicy.desiredScale(
+            source, drawW, drawH, targetCtx.getTransform(), entry.rot || 0,
+          );
+          source = stickerPreviewCache.select(
+            entry, source,
+            entry._colorEffectCompareOriginal === true ? "original" : getColorEffectSignature(getEffectiveColorEffect(entry)),
+            stickerScale,
+          );
+        } else if (sourceSize.w > 0 && sourceSize.h > 0 && !(options && options.skipMipmaps)) {
           var desiredScale = Math.max(
             (drawW * renderScale) / sourceSize.w,
             (drawH * renderScale) / sourceSize.h
@@ -92112,6 +92496,21 @@ window.SoapyPanels = window.SoapyPanels || {};
       function markBackgroundDirty() {
 
         var options = arguments.length > 0 ? arguments[0] : null;
+
+        var nextCanvasPaintCompositing = hasPaintMaskStrokes(state && state.bg);
+        if (nextCanvasPaintCompositing !== canvasPaintCompositing) {
+          canvasPaintCompositing = nextCanvasPaintCompositing;
+          // Changing compositor affects every image, including foreground images.
+          // Rebuild DOM layers and both canvas layers in the same render frame.
+          options = null;
+          bgTileCacheValid = false;
+          bgDragCacheValid = false;
+          bgDragCacheExcludeId = null;
+          clearDragProxyBackgrounds();
+          invalidateDragStageCache();
+          stageNeedsRender = true;
+          forceFullStageRender = true;
+        }
 
         var skipCacheDirty = false;
         var entry = null;
@@ -92666,7 +93065,7 @@ window.SoapyPanels = window.SoapyPanels || {};
               createImageBitmap(canvasRef)
                 .then(function (bitmap) {
                   if (!levelRef) return;
-                  if (entryRef && entryRef._mipmapsReleased) {
+                  if (levelRef.released || (entryRef && entryRef._mipmapsReleased)) {
                     if (bitmap && typeof bitmap.close === "function") {
                       try {
                         bitmap.close();
@@ -92696,7 +93095,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                 canvasRef.toBlob(
                   function (blob) {
                     if (!blob) return;
-                    if (entryRef && entryRef._mipmapsReleased) return;
+                    if (levelRef.released || (entryRef && entryRef._mipmapsReleased)) return;
                     try {
                       // Replace any previous URL defensively (should be rare).
                       if (levelRef.blobUrl && typeof URL.revokeObjectURL === "function") {
@@ -92725,61 +93124,35 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function releaseBackgroundMipmapResources(entry) {
+        if (entry) stickerPreviewCache.release(entry);
         if (!entry || !entry.mipmaps || typeof entry.mipmaps !== "object") return;
-        try {
-          entry._mipmapsReleased = true;
-        } catch (_e0) { }
-        if (typeof URL !== "undefined" && URL && typeof URL.revokeObjectURL === "function") {
-          try {
-            for (var key in entry.mipmaps) {
-              if (!Object.prototype.hasOwnProperty.call(entry.mipmaps, key)) continue;
-              var levels = entry.mipmaps[key];
-              if (!Array.isArray(levels)) continue;
-              for (var i = 0; i < levels.length; i++) {
-                var level = levels[i];
-                if (level && level.blobUrl) {
-                  try {
-                    URL.revokeObjectURL(level.blobUrl);
-                  } catch (_e) { }
-                  level.blobUrl = null;
-                }
-                if (level && level.bitmap && typeof level.bitmap.close === "function") {
-                  try {
-                    level.bitmap.close();
-                  } catch (_e2) { }
-                  level.bitmap = null;
-                }
-              }
-            }
-          } catch (_e3) { }
-        } else {
-          // Still attempt to close ImageBitmaps even if URL API isn't available.
-          try {
-            for (var key2 in entry.mipmaps) {
-              if (!Object.prototype.hasOwnProperty.call(entry.mipmaps, key2)) continue;
-              var levels2 = entry.mipmaps[key2];
-              if (!Array.isArray(levels2)) continue;
-              for (var j = 0; j < levels2.length; j++) {
-                var level2 = levels2[j];
-                if (level2 && level2.bitmap && typeof level2.bitmap.close === "function") {
-                  try {
-                    level2.bitmap.close();
-                  } catch (_e4) { }
-                  level2.bitmap = null;
-                }
-              }
-            }
-          } catch (_e5) { }
-        }
+        entry._mipmapsReleased = true;
+        Object.values(entry.mipmaps).forEach(function (levels) {
+          if (!Array.isArray(levels)) return;
+          levels.forEach(function (level) {
+            if (!level) return;
+            level.released = true;
+            if (level.blobUrl) URL.revokeObjectURL(level.blobUrl);
+            if (level.bitmap && typeof level.bitmap.close === "function") level.bitmap.close();
+            // Native canvas backing stores must be released now, not at a later JS GC.
+            if (level.canvas) level.canvas.width = level.canvas.height = 0;
+            level.blobUrl = level.bitmap = level.source = level.canvas = null;
+          });
+        });
+        entry.mipmaps = null;
       }
 
       function releaseBackgroundEntryResources(entry) {
         if (!entry) return;
+        if (continuousPausedVideos) continuousPausedVideos.delete(entry);
         releaseColorEffectRuntime(entry);
         try {
           if (entry.id) removeBackgroundDomElementById(entry.id);
         } catch (_e) { }
         try {
+          entry.gifDecodeToken = (entry.gifDecodeToken || 0) + 1;
+          if (entry.gifDecodeController) entry.gifDecodeController.abort();
+          if (entry.gifRuntime) entry.gifRuntime.release();
           entry.gifRuntime = null;
           entry.gifDecodePending = false;
         } catch (_e0) { }
@@ -92802,6 +93175,11 @@ window.SoapyPanels = window.SoapyPanels || {};
           entry.videoRuntime = null;
         } catch (_e3) { }
         releaseBackgroundMipmapResources(entry);
+        [entry.displaySource, entry.dragDisplaySource].forEach(function (source) {
+          if (source && source !== entry.image && source.tagName === "CANVAS") source.width = source.height = 0;
+        });
+        if (!exportJobActive && pageStore && pageStore.isBusy() && entry.image && entry.image.tagName === "IMG") entry.image.removeAttribute("src");
+        entry.displaySource = entry.dragDisplaySource = entry.image = null;
       }
 
       function selectBackgroundMipmapSource(entry, baseSource, desiredScale) {
@@ -93245,6 +93623,9 @@ window.SoapyPanels = window.SoapyPanels || {};
       function shouldUseDomLayerForEntry(entry) {
         if (!isPerImageDomBackgroundEnabled()) return false;
         if (!entry) return false;
+        // The DOM image layer sits beneath bgStage. Composite images with canvas
+        // paint so their ordering matches export, including transparent pixels.
+        if (hasPaintMaskStrokes(state && state.bg)) return false;
         if (getEffectiveColorEffect(entry)) return false;
         if (hasVideoBackgrounds()) return false;
         if (isGifBackground(entry)) return false;
@@ -93307,10 +93688,10 @@ window.SoapyPanels = window.SoapyPanels || {};
       function removeBackgroundDomElementById(id) {
         if (!id) return;
         var el = bgDomLayerBackMap[id];
-        if (el && el.parentNode) el.parentNode.removeChild(el);
+        if (el) { if (!isSnapshotRestoreRenderActive()) el.removeAttribute("src"); el.remove(); }
         delete bgDomLayerBackMap[id];
         var elFront = bgDomLayerFrontMap[id];
-        if (elFront && elFront.parentNode) elFront.parentNode.removeChild(elFront);
+        if (elFront) { if (!isSnapshotRestoreRenderActive()) elFront.removeAttribute("src"); elFront.remove(); }
         delete bgDomLayerFrontMap[id];
       }
 
@@ -93326,7 +93707,9 @@ window.SoapyPanels = window.SoapyPanels || {};
             ? lodSpec.scale
             : 1;
 
-        var el = map[entry.id];
+        var otherMap = isFront ? bgDomLayerBackMap : bgDomLayerFrontMap;
+        var el = map[entry.id] || otherMap[entry.id];
+        if (el && otherMap[entry.id]) { delete otherMap[entry.id]; map[entry.id] = el; }
         // Keep an <img> so Chromium's image pipeline (decode/cache/tiling) stays in control.
         if (!el || el.tagName !== "IMG") {
           if (el && el.parentNode) el.parentNode.removeChild(el);
@@ -93363,7 +93746,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
 
         var bounds = getBackgroundImageBounds(entry);
-        var lod = getBackgroundDomLodSpec(entry, zoom, bounds);
+        var existingDom = bgDomLayerBackMap[entry.id] || bgDomLayerFrontMap[entry.id];
+        var lod = isSnapshotRestoreRenderActive() ? { src: existingDom ? existingDom.src : entry.src, scale: 1 } : getBackgroundDomLodSpec(entry, zoom, bounds);
         var el = ensureBackgroundDomElement(entry, lod);
         if (!el) return null;
 
@@ -94073,7 +94457,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         }
 
-        if (entry && isStickerBackground(entry)) {
+        if (entry) {
 
           var flipHandle = getBackgroundImageFlipHandle({
 
@@ -94659,6 +95043,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function resetTransientStateForSnapshotRestore() {
+        clearBubbleAlignment();
         var pointerId = state ? state.activePointer : null;
         releaseActivePointerCaptures(pointerId);
         if (state) {
@@ -95305,6 +95690,12 @@ window.SoapyPanels = window.SoapyPanels || {};
         var minY = cy - bboxHalfH;
         var maxY = cy + bboxHalfH;
 
+        if (bubble.type === "arrow") {
+          arrowGeometry.worldHull(bubble).forEach(function (point) {
+            minX = Math.min(minX, point.x); maxX = Math.max(maxX, point.x);
+            minY = Math.min(minY, point.y); maxY = Math.max(maxY, point.y);
+          });
+        }
         var previousTailId = bubble.activeTailId;
         var bubbleTails = getBubbleTails(bubble);
         for (var tailIndex = 0; tailIndex < bubbleTails.length; tailIndex++) {
@@ -100660,6 +101051,8 @@ window.SoapyPanels = window.SoapyPanels || {};
             rot: roundMerge2RenderCacheNumber(bubble.rot || 0),
             hexInset: roundMerge2RenderCacheNumber(bubble.hexInset),
             polygonSides: bubble.polygonSides == null ? null : bubble.polygonSides,
+            arrowCurve: bubble.type === "arrow" ? arrowGeometry.normalize(bubble.arrowCurve) : null,
+            arrowHeadMode: bubble.type === "arrow" ? arrowGeometry.mode(bubble.arrowHeadMode) : null,
             arrowShaftRatio: roundMerge2RenderCacheNumber(
               bubble.arrowShaftRatio
             ),
@@ -105769,7 +106162,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         setCanvasCheckerVisibility(canvasOpacity <= 0.001);
       }
 
-      function renderStage() {
+      function renderStage(switchStack) {
         var connectorStagePerfStart = startConnectorTailPerfTimer();
         incrementConnectorTailPerfCounter("stageFrames");
         var renderScale = getRenderScaleValue();
@@ -106109,16 +106502,22 @@ window.SoapyPanels = window.SoapyPanels || {};
         bubbleStackCtx.globalCompositeOperation = "source-over";
         setSmoothingMode(bubbleStackCtx, "high");
 
-        bubbleStackCtx.save();
-        bubbleStackCtx.scale(renderScale, renderScale);
-        renderBubblesToLayer(bubbleStackCtx, renderScale, {
-          foregroundLayer: "below",
-          strokeBelowExisting: hasMergedSoloTail,
-          bypassConnectorCache:
-            !!activeLiveBubbleResizePerfFrame ||
-            bypassConnectorRasterCacheOnce,
-        });
-        bubbleStackCtx.restore();
+        var stack = switchStack && switchStack.stack;
+        if (stack && switchStack.scale === renderScale &&
+            stack.width === bubbleStackCanvas.width && stack.height === bubbleStackCanvas.height) {
+          bubbleStackCtx.drawImage(stack, 0, 0);
+        } else {
+          bubbleStackCtx.save();
+          bubbleStackCtx.scale(renderScale, renderScale);
+          renderBubblesToLayer(bubbleStackCtx, renderScale, {
+            foregroundLayer: "below",
+            strokeBelowExisting: hasMergedSoloTail,
+            bypassConnectorCache:
+              !!activeLiveBubbleResizePerfFrame ||
+              bypassConnectorRasterCacheOnce,
+          });
+          bubbleStackCtx.restore();
+        }
         bubbleTileCacheValid = true;
         bubbleTileCacheScale = renderScale;
 
@@ -106681,11 +107080,15 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (pendingDrawFrame !== null) return;
 
-        pendingDrawFrame = requestAnimationFrame(flushRenderFrame);
+        pendingDrawFrame = requestAnimationFrame(function () { flushRenderFrame(); });
 
       }
 
-      function flushRenderFrame() {
+      function flushRenderFrame(switchLayers) {
+        var previewDrawStarted = previewMetrics.enabled ? perfNow() : 0;
+        if (!document.hidden && continuousMediaVisible && state && state.bg && state.bg.images) {
+          state.bg.images.forEach(function (entry) { scheduleAnimatedPreview(entry, false); });
+        }
 
         syncDragProxyState();
         syncCanvasLayerVisibility();
@@ -106727,7 +107130,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           overlayNeedsRender = false;
 
-          renderStage();
+          renderStage(switchLayers);
 
           captureRenderedBubbleRects(lastStageRenderScale);
           finalizeLiveBubbleResizePerfFrame();
@@ -106740,6 +107143,8 @@ window.SoapyPanels = window.SoapyPanels || {};
           renderOverlayOnlyLayer();
 
         }
+
+        if (previewMetrics.enabled) previewMetrics.record("drawMs", perfNow() - previewDrawStarted);
 
         if (
           selectionOverlayRevisionPending &&
@@ -107247,7 +107652,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (!getSpeechTailSeamReportEligibility(bubble)) {
 
-          if (statusEl) statusEl.textContent = "Select a regular speech or round tail first";
+          if (statusEl) i18n.setText(statusEl, "ui.select_a_regular_speech_or_round_tail_first");
 
           return;
 
@@ -107263,7 +107668,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (!report) {
 
-          if (statusEl) statusEl.textContent = "Tail seam report unavailable";
+          if (statusEl) i18n.setText(statusEl, "ui.tail_seam_report_unavailable");
 
           return;
 
@@ -107275,9 +107680,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           if (statusEl) {
 
-            statusEl.textContent = copied
-              ? "Tail seam report copied"
-              : "Tail seam report copy failed";
+            i18n.bind(statusEl, "textContent", function () { return copied ? tr("ui.tail_seam_report_copied") : tr("ui.tail_seam_report_copy_failed"); });
 
           }
 
@@ -107428,8 +107831,10 @@ window.SoapyPanels = window.SoapyPanels || {};
         throw new Error("Soapy Panels history helper did not load.");
       }
 
+      var pageHistoryBudget = { members: new Set(), sequence: 0, maxEntries: 200 };
       var historyStack = historyHelpers.createHistoryStack({
         maxEntries: HISTORY_MAX,
+        budget: pageHistoryBudget,
       });
 
       var clipboard = null;
@@ -107563,7 +107968,6 @@ window.SoapyPanels = window.SoapyPanels || {};
               images: serializeBackgroundImages(options),
             },
             bubbles: state.bubbles,
-            savedStyles: state.savedStyles,
             selectedId: state.selectedId,
             selectedBgImageId: state.selectedBgImageId,
           });
@@ -107610,60 +108014,569 @@ window.SoapyPanels = window.SoapyPanels || {};
         throw new Error(message);
       }
 
-      var lastSavedSnapshot = null;
-      var allowUnloadWithoutPrompt = false;
-      var allowUnloadTimer = null;
-      var projectSafetyOverlayEl = $("#projectSafetyOverlay");
-      var projectSafetyDialogEl = $("#projectSafetyDialog");
-      var projectSafetyTitleEl = $("#projectSafetyTitle");
-      var projectSafetyDescriptionEl = $("#projectSafetyDescription");
-      var projectSafetyCancelEl = projectSafetyOverlayEl
-        ? projectSafetyOverlayEl.querySelector("[data-project-safety-cancel]")
-        : null;
-      var projectSafetyContinueEl = projectSafetyOverlayEl
-        ? projectSafetyOverlayEl.querySelector("[data-project-safety-continue]")
-        : null;
-      var projectSafetyDialogState = {
-        open: false,
-        resolve: null,
-        returnFocus: null,
-      };
+      // The legacy compositor has scene-specific geometry and raster caches. A scope
+      // isolates those alongside the artwork for each synchronous composition step.
+      function createPagePreviewScene(scene) {
+        var scope = {
+          state:scene,
+          skipRenderNormalizationForSnapshotRestore:true,
+          merge2RenderCacheEntries:Object.create(null),
+          merge2RenderCacheOrder:[],
+          merge2ScratchCanvases:Object.create(null),
+          connectorRenderCacheEntries:Object.create(null),
+          connectorRenderCacheOrder:[],
+          connectorRenderCachePixels:0,
+          connectorRenderCacheLatestByComponentKey:Object.create(null),
+          connectorTileCacheByComponentKey:Object.create(null),
+          connectorTileCacheOrder:[],
+          connectorTileCacheSurfacePixels:0,
+          connectorMaskProxyCacheByBubbleId:Object.create(null),
+          connectorGeometryHintCacheByBubbleId:Object.create(null),
+          connectorTailRevisionClock:1,
+          connectorTailRevisionByBubbleId:Object.create(null),
+          soloConnectorTopologyRevision:1,
+          soloConnectorTopologyCache:null,
+          bypassConnectorRasterCacheOnce:true
+        };
+        function read(){return {
+          state:state,
+          skipRenderNormalizationForSnapshotRestore:skipRenderNormalizationForSnapshotRestore,
+          merge2RenderCacheEntries:merge2RenderCacheEntries,
+          merge2RenderCacheOrder:merge2RenderCacheOrder,
+          merge2ScratchCanvases:merge2ScratchCanvases,
+          connectorRenderCacheEntries:connectorRenderCacheEntries,
+          connectorRenderCacheOrder:connectorRenderCacheOrder,
+          connectorRenderCachePixels:connectorRenderCachePixels,
+          connectorRenderCacheLatestByComponentKey:connectorRenderCacheLatestByComponentKey,
+          connectorTileCacheByComponentKey:connectorTileCacheByComponentKey,
+          connectorTileCacheOrder:connectorTileCacheOrder,
+          connectorTileCacheSurfacePixels:connectorTileCacheSurfacePixels,
+          connectorMaskProxyCacheByBubbleId:connectorMaskProxyCacheByBubbleId,
+          connectorGeometryHintCacheByBubbleId:connectorGeometryHintCacheByBubbleId,
+          connectorTailRevisionClock:connectorTailRevisionClock,
+          connectorTailRevisionByBubbleId:connectorTailRevisionByBubbleId,
+          soloConnectorTopologyRevision:soloConnectorTopologyRevision,
+          soloConnectorTopologyCache:soloConnectorTopologyCache,
+          bypassConnectorRasterCacheOnce:bypassConnectorRasterCacheOnce
+        };}
+        function write(value){
+          state=value.state;skipRenderNormalizationForSnapshotRestore=value.skipRenderNormalizationForSnapshotRestore;
+          merge2RenderCacheEntries=value.merge2RenderCacheEntries;
+          merge2RenderCacheOrder=value.merge2RenderCacheOrder;
+          merge2ScratchCanvases=value.merge2ScratchCanvases;
+          connectorRenderCacheEntries=value.connectorRenderCacheEntries;
+          connectorRenderCacheOrder=value.connectorRenderCacheOrder;
+          connectorRenderCachePixels=value.connectorRenderCachePixels;
+          connectorRenderCacheLatestByComponentKey=value.connectorRenderCacheLatestByComponentKey;
+          connectorTileCacheByComponentKey=value.connectorTileCacheByComponentKey;
+          connectorTileCacheOrder=value.connectorTileCacheOrder;
+          connectorTileCacheSurfacePixels=value.connectorTileCacheSurfacePixels;
+          connectorMaskProxyCacheByBubbleId=value.connectorMaskProxyCacheByBubbleId;
+          connectorGeometryHintCacheByBubbleId=value.connectorGeometryHintCacheByBubbleId;
+          connectorTailRevisionClock=value.connectorTailRevisionClock;
+          connectorTailRevisionByBubbleId=value.connectorTailRevisionByBubbleId;
+          soloConnectorTopologyRevision=value.soloConnectorTopologyRevision;
+          soloConnectorTopologyCache=value.soloConnectorTopologyCache;
+          bypassConnectorRasterCacheOnce=value.bypassConnectorRasterCacheOnce;}
+        return {
+          run:function(action){var live=read();write(scope);try{return action();}finally{scope=read();write(live);}},
+          dispose:function(){
+            var seen=new WeakSet();
+            function release(value){
+              if(!value||typeof value!=='object'||seen.has(value))return;
+              seen.add(value);
+              if(value instanceof HTMLCanvasElement){value.width=value.height=0;return;}
+              if(value instanceof ImageBitmap){value.close();return;}
+              Object.values(value).forEach(release);
+            }
+            Object.keys(scope).forEach(function(key){if(key!=='state')release(scope[key]);});
+          }
+        };
+      }
 
-      function takeProjectSnapshot() {
-        try {
-          return JSON.stringify({
-            bg: {
-              color: state.bg.color,
-              opacity: state.bg.opacity,
-              w: state.bg.w,
-              h: state.bg.h,
-              gradient: state.bg.gradient || null,
-              paintMask: state.bg.paintMask ? normalizePaintMask(state.bg.paintMask) : { strokes: [] },
-              images: serializeBackgroundImages({ omitVideo: true }),
-            },
-            bubbles: state.bubbles,
-            savedStyles: state.savedStyles,
-          });
-        } catch (_e) {
-          return null;
+      function captureContinuousPagePreview(scale) {
+        // Reuse the already-rendered artwork when its layers are current. Selection
+        // handles live on a separate canvas and are never copied into the preview.
+        if (!stageNeedsRender && !forceStageRender && !fastPreviewActive && !hasForegroundBackgrounds()) {
+          var out=document.createElement('canvas');
+          out.width=Math.max(1,Math.floor(state.bg.w*scale));out.height=Math.max(1,Math.floor(state.bg.h*scale));
+          try {
+            var c=out.getContext('2d');c.scale(scale,scale);
+            c.fillStyle=resolveGradientPaint(c,state.bg.gradient,0,0,state.bg.w,state.bg.h,state.bg.color);
+            c.globalAlpha=state.bg.opacity;c.fillRect(0,0,state.bg.w,state.bg.h);c.globalAlpha=1;
+            applyPaintMask(c,'canvas',state.bg);
+            forEachBackgroundEntryBelowPass({skipDomLayers:false},function(entry){
+              drawBackgroundEntryOnContext(c,entry,{useDisplaySource:true,skipMipmaps:true,renderScale:scale,smoothingQuality:'high'});
+            });
+            c.drawImage(canvas,0,0,state.bg.w,state.bg.h);
+            return out;
+          } catch(error){out.width=out.height=0;throw error;}
+        }
+        var scene=Object.assign({},state,{bubbles:cloneBubblesForRender(state.bubbles),bg:Object.assign({},state.bg,{images:state.bg.images.map(function(entry){return Object.assign({},entry);})})});
+        var scope=createPagePreviewScene(scene);
+        try{return scope.run(function(){return renderCompositeToCanvas({renderScale:scale,useDisplaySource:true,preview:true});});}
+        finally{scope.dispose();}
+      }
+
+      function setContinuousMediaVisibility(visible) {
+        continuousMediaVisible = visible;
+        animatedPreviewScheduler.setPaused(document.hidden || !visible);
+        var now = perfNow();
+        (state.bg.images || []).forEach(function (entry) {
+          var gif = getGifRuntime(entry);
+          if (gif) {
+            if (!visible && gif.continuousPausedAt == null) gif.continuousPausedAt = now;
+            else if (visible && gif.continuousPausedAt != null) {
+              gif.startedAtMs += now - gif.continuousPausedAt;
+              delete gif.continuousPausedAt;
+            }
+          }
+          var video = getVideoRuntime(entry);
+          if (!video || !video.video) return;
+          if (!visible && !video.video.paused) {
+            continuousPausedVideos.set(entry, video.video);
+            video.video.pause();
+          } else if (visible && continuousPausedVideos.has(entry)) {
+            continuousPausedVideos.delete(entry);
+            video.video.play().catch(function () {});
+          }
+        });
+        if (visible) {
+          continuousPausedVideos.clear();
+          if (getAnimatedGifEntries().length) requestGifPlaybackFrame();
+          requestRenderFrame();
         }
       }
 
-      function markProjectSaved() {
-        var snap = takeProjectSnapshot();
-        if (snap) lastSavedSnapshot = snap;
+      async function decodePagePreviewDataUrl(source, signal, metrics) {
+        var comma=source.indexOf(','), header=source.slice(0,comma);
+        if(!/;base64/i.test(header))return dataUrlToBlob(source);
+        var mime=/^data:([^;]+)/i.exec(header), parts=[];
+        // Decode large embedded sources in small units so input can preempt preview work.
+        for(var offset=comma+1;offset<source.length;offset+=262144){
+          signal.throwIfAborted();
+          var started=performance.now();
+          var binary=atob(source.slice(offset,offset+262144)), bytes=new Uint8Array(binary.length);
+          for(var i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+          parts.push(bytes);metrics.step(performance.now()-started);
+          await metrics.yield();
+        }
+        return new Blob(parts,{type:mime?mime[1]:'application/octet-stream'});
       }
 
-      function hasUnsavedProjectChanges() {
-        if (!lastSavedSnapshot) return false;
-        var snap = takeProjectSnapshot();
-        if (!snap) return false;
-        return snap !== lastSavedSnapshot;
+      async function loadPagePreviewImage(entry, spec, signal, metrics) {
+        signal.throwIfAborted();
+        var blob = bgSourceBlobCache[String(entry.id)] || bgVideoBlobCache[String(entry.id)];
+        var source = entry.src || bgHistorySrcCache[String(entry.id)];
+        if (!blob && source && source.startsWith('data:')) blob = await decodePagePreviewDataUrl(source,signal,metrics);
+        if (!blob) {
+          if (!source) throw new Error('Page preview source is unavailable');
+          var response = await fetch(source, {signal:signal});
+          blob = await response.blob();
+        }
+        var image, video, url;
+        var naturalW = entry.naturalWidth || entry.width || spec.width;
+        var naturalH = entry.naturalHeight || entry.height || spec.height;
+        var scale = Math.min(1, spec.scale, Math.sqrt(2097152 / (naturalW * naturalH)), 4096 / Math.max(naturalW, naturalH));
+        var resize = {resizeWidth:Math.max(1,Math.floor(naturalW*scale)),resizeHeight:Math.max(1,Math.floor(naturalH*scale)),resizeQuality:'high'};
+        try {
+          if (entry.mediaKind === 'video') {
+            video = document.createElement('video');
+            video.muted = true; video.preload = 'auto';
+            url = URL.createObjectURL(blob);
+            await new Promise(function (resolve, reject) {
+              var timer = setTimeout(function(){finish(new Error('Preview video timed out'));},10000);
+              function abort(){finish(new DOMException('Canceled','AbortError'));}
+              function finish(error){clearTimeout(timer);signal.removeEventListener('abort',abort);video.onloadeddata=video.onerror=null;error?reject(error):resolve();}
+              video.onloadeddata=function(){finish();};video.onerror=function(){finish(new Error('Preview video failed'));};
+              signal.addEventListener('abort',abort,{once:true});video.src=url;
+            });
+            if (entry.currentTimeMs > 0 && Number.isFinite(video.duration)) {
+              await new Promise(function(resolve,reject){
+                var timer=setTimeout(function(){finish(new Error('Preview seek timed out'));},5000);
+                function abort(){finish(new DOMException('Canceled','AbortError'));}
+                function finish(error){clearTimeout(timer);signal.removeEventListener('abort',abort);video.onseeked=null;error?reject(error):resolve();}
+                video.onseeked=function(){finish();};signal.addEventListener('abort',abort,{once:true});
+                video.currentTime=Math.min(entry.currentTimeMs/1000,Math.max(0,video.duration-0.01));
+              });
+            }
+            image = await createImageBitmap(video,resize);
+          } else {
+            if (entry.mediaKind === 'gif' || isGifSource(source, blob.type)) {
+              var bytes = await blob.arrayBuffer();
+              window.SoapyGifPolicy.inspect(bytes, {maxFrames:1});
+            }
+            // ImageBitmap decodes a single still frame, never an animated HTML image.
+            image = await createImageBitmap(blob,resize);
+          }
+          signal.throwIfAborted();
+          metrics.decoded(image.width * image.height);
+          if (entry.colorEffect) {
+            if (!pagePreviewEffects) pagePreviewEffects = window.SoapyPanels.images.effectsRuntime.createProcessor();
+            var filtered = await pagePreviewEffects.process(image, entry.colorEffect, {key:'page-preview',maxDimension:4096});
+            image.close(); image = filtered;
+            signal.throwIfAborted();
+            if (!image) throw new Error('Preview effect canceled');
+          }
+          return image;
+        } catch(error) { if (image) image.close(); throw error; }
+        finally {
+          if(video){video.pause();video.removeAttribute('src');video.load();}
+          if(url)URL.revokeObjectURL(url);
+        }
       }
+
+      async function renderDetachedPagePreview(data, spec, signal, metrics) {
+        hydrateHistoryBackgroundSources(data.bg.images);
+        // Every resumable step receives the detached scene. Legacy drawing helpers
+        // read `state`, but it is restored before yielding, decoding or handling input.
+        var scene = Object.assign({}, state, data, {selectedId:null,selectedBgImageId:null,drag:null,activePointer:null});
+        scene.bg = Object.assign({}, data.bg, {renderScale:spec.scale});
+        var output = document.createElement('canvas');
+        var steps = compositeRenderSteps({outputCanvas:output,renderScale:spec.scale,preview:true,yieldBubbles:true});
+        var held = null, completed = false;
+        var scope = createPagePreviewScene(scene);
+        function step(method) { return scope.run(function(){return steps[method]();}); }
+        function releaseHeld() {
+          if (!held) return;
+          releaseBackgroundMipmapResources(held);
+          if(held.image)held.image.close();
+          held.image = null; held = null;
+        }
+        try {
+          var result;
+          do {
+            signal.throwIfAborted();
+            var stepStart = performance.now();
+            result = step('next');
+            metrics.step(performance.now()-stepStart);
+            releaseHeld();
+            if (!result.done) {
+              await metrics.yield();
+              if (result.value) {
+                held = result.value;
+                held.image = await loadPagePreviewImage(held,spec,signal,metrics);
+                // Filtering has already been applied to the still bitmap.
+                held.colorEffect = null;
+                held.mediaKind = 'image';
+              }
+            }
+          } while (!result.done);
+          completed = true;
+          return result.value;
+        } finally {
+          step('return'); releaseHeld(); scope.dispose();
+          if(!completed)output.width=output.height=0;
+        }
+      }
+
+      function captureSinglePageView() {
+        var margin = getCanvasMargins();
+        return { zoom: state.zoom, left: getViewScrollLeft(), top: getViewScrollTop(),
+          marginX: margin.x, marginY: margin.y };
+      }
+
+      function restoreSinglePageView(view) {
+        setZoom(view.zoom);
+        var margin = getCanvasMargins();
+        setViewScroll(view.left + margin.x - view.marginX, view.top + margin.y - view.marginY);
+      }
+
+      function initializeContinuousPages() {
+        pagePreviews = window.SoapyPanels.project.pagePreviews.create({
+          dpr:function(){return window.devicePixelRatio||1;},
+          data:pageStore.previewData,
+          idle:function(){return continuousPages && continuousPages.idle() && (!pageTabsUI || pageTabsUI.idle());},
+          activeId:pageStore.activeId,
+          renderActive:function(task){return captureContinuousPagePreview(task.scale);},
+          repaint:function(){if(continuousPages)continuousPages.repaint();if(pageTabsUI)pageTabsUI.repaint();},
+          render:renderDetachedPagePreview,
+          dispose:function(){if(pagePreviewEffects){pagePreviewEffects.destroy();pagePreviewEffects=null;}}
+        });
+        continuousPages = window.SoapyPanels.project.continuousPages.create({
+          document:document,scroller:scroller,sizer:sizer,inner:inner,pages:pageStore,previews:pagePreviews,tr:tr,i18n:i18n,
+          zoom:function(){return state.zoom||1;},dimensions:function(){return state.bg;},
+          visibility:setContinuousMediaVisibility,
+          cameraChanged:function(){requestRulerDraw();},
+          idle:function(){return !state.drag && state.activePointer==null && !state.zoomingMode && !guardedMediaPending && !exportJobActive && !isSnapshotRestoreRenderActive() && !documentOperations.isBusy() && !imageEffectsEditorState.entryId;},
+          canSwitch:function(){return !(pageTabsUI && pageTabsUI.interacting()) && !(pageStore.isBusy()||state.drag||state.activePointer!=null||guardedMediaPending||isSnapshotRestoreRenderActive()||exportJobActive||documentOperations.isBusy()||projectLifecycle.isTransitioning()||imageEffectsEditorState.entryId);},
+          canAutoSelect:function(){return !(projectRecoveryUI && projectRecoveryUI.isLocked());},
+          getSingleView:captureSinglePageView,
+          restoreSingleView:function(view){layoutCanvasForZoom();if(view)restoreSinglePageView(view);requestAnchorSyncAll();scheduleRulerRefresh();},
+          report:function(error){console.error(error);alert(tr('pages.failed'));}
+        });
+        // Scroll and selection cannot enter the editor while a page is being hydrated.
+        ['pointerdown','click','dblclick','input','change','beforeinput','cut','paste','drop'].forEach(function(type){
+          document.addEventListener(type,function(event){
+            if (!pageStore.isBusy()) return;
+            if (event.target.closest?.('.continuous-scrollbar')) return;
+            if (pageStore.switchingTo()) {
+              if (event.target.closest?.('#pageTabs button[data-page-id], .continuous-page')) return;
+              if (type === 'click' && continuousPages.enabled() && event.target.closest?.('#canvasSizer'))
+                continuousPages.activate(pageStore.activeId(), false);
+            }
+            event.preventDefault();event.stopImmediatePropagation();
+          },true);
+        });
+        document.fonts.addEventListener('loadingdone',function(){pagePreviews.refreshFonts();continuousPages.repaint();if(pageTabsUI)pageTabsUI.refresh();});
+        if(pageTabsUI)pageTabsUI.attach(pagePreviews,continuousPages);
+      }
+
+      function initializePageTabs() {
+        ["pointerdown", "click", "input", "change", "keydown", "beforeinput"].forEach(function (type) {
+          document.addEventListener(type, function (event) {
+            if (!isSnapshotRestoreRenderActive()) return;
+            if (event.target.closest && event.target.closest("#mi-save, #mi-save-as, #mi-open, #mi-exp-png, #mi-exp-jpg, #mi-exp-gif, #mi-exp-mp4")) return;
+            if (event.type === "keydown" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+              if (event.shiftKey) saveProjectAs(); else saveProject();
+            } else if (event.type === "keydown" && (event.ctrlKey || event.metaKey) &&
+                (event.key.toLowerCase() === "z" || event.key.toLowerCase() === "y")) {
+              enqueueHistoryRestore(event.shiftKey || event.key.toLowerCase() === "y" ? "redo" : "undo");
+            } else if (event.type === "click" && event.target.closest) {
+              if (event.target.closest("#mi-undo")) enqueueHistoryRestore("undo");
+              if (event.target.closest("#mi-redo")) enqueueHistoryRestore("redo");
+            }
+            event.preventDefault(); event.stopImmediatePropagation();
+          }, true);
+        });
+        document.addEventListener("keydown", function (event) {
+          if (pageStore && pageStore.isBusy()) { event.preventDefault(); event.stopImmediatePropagation(); }
+        }, true);
+        function canonicalString(value) {
+          function canonical(v) {
+            if (Array.isArray(v)) return v.map(canonical);
+            if (!v || typeof v !== "object") return v;
+            var out = {}; Object.keys(v).sort().forEach(function (key) { out[key] = canonical(v[key]); }); return out;
+          }
+          return JSON.stringify(canonical(value));
+        }
+        function duplicatePage(data) {
+          var copy = JSON.parse(JSON.stringify(data)), ids = new Map();
+          function collect(v) { if (!v || typeof v !== "object") return;
+            if (typeof v.id === "string") ids.set(v.id, uid());
+            Object.values(v).forEach(collect);
+          }
+          collect(copy);
+          function remap(v) { if (typeof v === "string") return ids.get(v) || v;
+            if (!v || typeof v !== "object") return v;
+            Object.keys(v).forEach(function (key) { v[key] = remap(v[key]); }); return v;
+          }
+          remap(copy);
+          ids.forEach(function (id, previous) {
+            if (bgSourceBlobCache[previous]) bgSourceBlobCache[id] = bgSourceBlobCache[previous];
+            if (bgVideoBlobCache[previous]) bgVideoBlobCache[id] = bgVideoBlobCache[previous];
+          });
+          delete copy.selectedId; delete copy.selectedBgImageId;
+          return copy;
+        }
+        // Single-page mode has no continuous preview layer. Borrow the cache's
+        // own canvas and keep the outgoing editor intact underneath until commit.
+        var switchPreview = document.createElement("div");
+        switchPreview.className = "page-switch-preview";
+        switchPreview.setAttribute("aria-hidden", "true");
+        function hideSwitchPreview() {
+          if (!switchPreview.isConnected) return;
+          switchPreview.remove();
+          switchPreview.replaceChildren();
+          sizer.style.opacity = "";
+        }
+        function previewSwitch(page) {
+          pageTabsUI.pending(page.id);
+          if (continuousPages.enabled()) return;
+          hideSwitchPreview();
+          if (page.id === pageStore.activeId()) return;
+          var bg = page.data.bg;
+          var bitmap = pagePreviews.get({ id: page.id, revision: page.revision, w: bg.w, h: bg.h }, 1);
+          if (!bitmap) return;
+          var width = scroller.clientWidth, height = scroller.clientHeight;
+          var view = page.view;
+          var z = view ? view.zoom : clamp(Math.min(width / bg.w, height / bg.h, 1) * 0.8, 0.1, 1);
+          var backdrop = pageStore.backdrop(bg);
+          switchPreview.classList.toggle("page-checker", backdrop.checker);
+          switchPreview.style.setProperty("--page-zoom", String(z));
+          switchPreview.style.backgroundColor = backdrop.baseColor || "";
+          switchPreview.dataset.pageId = page.id;
+          switchPreview.style.width = bg.w * z + "px";
+          switchPreview.style.height = bg.h * z + "px";
+          switchPreview.style.left = (view ? view.marginX - view.left : (width - bg.w * z) / 2) + "px";
+          switchPreview.style.top = (view ? view.marginY - view.top : (height - bg.h * z) / 2) + "px";
+          switchPreview.append(bitmap);
+          scroller.append(switchPreview);
+          sizer.style.opacity = "0";
+        }
+        pageStore = window.SoapyPanels.project.pages.createPages({
+          previewSwitch: previewSwitch,
+          prepareSwitch: async function (page, signal) {
+            var layers = pagePreviews.takeLayers(page);
+            try {
+              // Let the camera and cached preview paint before costly decodes.
+              await new Promise(requestAnimationFrame);
+              signal.throwIfAborted();
+              var records = await prepareHistoryBackgrounds(page.data, null, signal, layers);
+              // The continuation runs as a microtask before the browser paints.
+              await new Promise(requestAnimationFrame);
+              return { records: records, layers: layers };
+            } catch (error) {
+              if (layers) layers.dispose();
+              throw error;
+            }
+          },
+          commitSwitch: commitPageSwitch,
+          disposeSwitch: function (prepared) {
+            disposePreparedHistory(prepared.records);
+            if (prepared.layers) prepared.layers.dispose();
+          },
+          resetNavigation:function(){if(continuousPages)continuousPages.cancelNavigation();},
+          uid: uid, defaultName: function (n) { return tr("pages.numbered", {number:n}); },
+          capture: function () {
+            var data = JSON.parse(takeSnapshot()); delete data.savedStyles;
+            data.bg.images.forEach(function (entry) { if (entry.mediaKind === "video") entry.videoPaused = true; });
+            return data;
+          },
+          getActiveBackground: function () { return state.bg; },
+          getImages: function () { return state.bg.images; },
+          getHistory: function () { return historyStack; },
+          setHistory: function (history) { historyStack = history; },
+          createHistory: function () { return historyHelpers.createHistoryStack({maxEntries:201,budget:pageHistoryBudget}); },
+          resetHistory: resetHistoryToCurrentSnapshot,
+          getView: function () {
+            return continuousPages && continuousPages.enabled() ? continuousPages.singleView(pageStore.activeId(), null) : captureSinglePageView();
+          },
+          beforeShow: function (outgoing, incoming, options) {
+            if (options.replace && pagePreviews) pagePreviews.clear();
+            if (!continuousPages || !continuousPages.enabled()) return;
+            continuousPages.rememberView(incoming.id, incoming.view);
+            if (options.replace) return;
+            if (outgoing) {
+              var metadata={id:outgoing.id,revision:outgoing.revision,w:state.bg.w,h:state.bg.h};
+              continuousPages.updateRevision(outgoing.id, outgoing.revision);
+              if (pagePreviews.has(metadata,state.zoom)) return;
+              var size = window.SoapyPanels.project.pagePreviews.resolution(state.bg.w, state.bg.h, state.zoom, window.devicePixelRatio || 1);
+              var preview = captureContinuousPagePreview(size.scale);
+              pagePreviews.capture({id:outgoing.id,revision:outgoing.revision,w:state.bg.w,h:state.bg.h}, state.zoom, preview);
+            }
+          },
+          previewChanged:function(){if(pageTabsUI)pageTabsUI.refresh();},
+          canSwitch: function () {
+            if (pageTabsUI && pageTabsUI.interacting()) return false;
+            if (guardedMediaPending || state.drag || state.activePointer != null || isSnapshotRestoreRenderActive() || exportJobActive || documentOperations.isBusy() || projectLifecycle.isTransitioning() || (projectRecoveryUI && projectRecoveryUI.isLocked())) return false;
+            if (imageEffectsEditorState.entryId) { alert(tr("pages.finishEffect")); return false; }
+            return true;
+          },
+          finishEdit: function () {
+            if (rangeDragTarget) handleRangePointerUp();
+            if (textEditorController && !$("#textEditorOverlay").hidden) textEditorController.save();
+            if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+            setTextEditing(false); cancelColorInteractionsForProjectReplacement();
+            historyStack.flushPending();
+          },
+          setBusy: function (busy) {
+            var navigating = !!pageStore.switchingTo();
+            var continuous = continuousPages && continuousPages.enabled();
+            appEl.inert = busy && !continuous && !navigating;
+            inner.inert = busy;
+            if (continuous && busy && !navigating) continuousPages.hideEditor();
+            if (!busy) hideSwitchPreview();
+            if (busy && pageTabsUI && !navigating) pageTabsUI.render();
+          },
+          restore: function (data, view, options) {
+            if (colorEffectProcessor) colorEffectProcessor.reset();
+            if (animatedPreviewProcessor) animatedPreviewProcessor.reset();
+            resetTransientStateForSnapshotRestore(); cancelPendingHistoryCommitTimers();
+            clearTransientRenderLayersForSnapshotRestore(); clearBubbleAlignment();
+            if (arrowCurveEditor) arrowCurveEditor.close();
+            return new Promise(function (resolve, reject) {
+              try {
+                restorePage(Object.assign({}, data, {savedStyles:options.replace ? options.savedStyles : state.savedStyles}), false, {
+                  documentReplace:!!options.replace, historyRestore:!options.replace,
+                  preserveFileHandles:!options.replace, preserveDockerMemory:false,
+                  selectedId:data.selectedId == null ? null : data.selectedId,
+                  selectedBgImageId:data.selectedBgImageId,
+                  onComplete:function () {
+                    if (view && !(continuousPages && continuousPages.enabled())) restoreSinglePageView(view);
+                    clearTransientRenderLayersForSnapshotRestore(); draw({force:true});
+                    requestAnimationFrame(function () { resolve(); });
+                  }, onError:reject
+                });
+              } catch (error) { reject(error); }
+            });
+          },
+          normalize:function(data){var normalized=projectSerialization.snapshotState(data);delete normalized.savedStyles;return normalized;},
+          duplicate:duplicatePage,
+          confirmDelete:function (name) { return pageTabsUI.confirmDelete(name); },
+          pruneSources:function (pages) {
+            var live = new Set();
+            pages.forEach(function (page) {
+              page.data.bg.images.forEach(function (image) { live.add(image.id); });
+              var h=page.history.getState(); h.past.concat(h.future).forEach(function (s) { JSON.parse(s).bg.images.forEach(function (i) { live.add(i.id); }); });
+            });
+            [bgSourceBlobCache,bgVideoBlobCache,bgHistorySrcCache].forEach(function (cache) { Object.keys(cache).forEach(function (id) { if (!live.has(id)) delete cache[id]; }); });
+          },
+          render:function (options) { if(continuousPages)continuousPages.changed(options); if(pageTabsUI)pageTabsUI.render(options); },
+          changed:function () { if(pageSnapshots)projectLifecycle.observe(); }
+        });
+        pageTabsUI = window.SoapyPanels.project.pagesUI({
+          document:document, pages:pageStore, tr:tr, i18n:i18n,
+          canSwitch:function(){return !(pageStore.isBusy()||state.drag||state.activePointer!=null||guardedMediaPending||isSnapshotRestoreRenderActive()||exportJobActive||documentOperations.isBusy()||projectLifecycle.isTransitioning()||imageEffectsEditorState.entryId);},
+          navigate:function(id){return continuousPages && continuousPages.enabled() ? continuousPages.activate(id,true) : pageStore.activate(id);},
+          updateLayout:function(apply) {
+            var margins = getCanvasMargins();
+            var x = getViewScrollLeft() - margins.x + scroller.clientWidth / 2;
+            var y = getViewScrollTop() - margins.y + scroller.clientHeight / 2;
+            apply();
+            layoutCanvasForZoom();
+            margins = getCanvasMargins();
+            setViewScroll(x + margins.x - scroller.clientWidth / 2, y + margins.y - scroller.clientHeight / 2, {skipRulers:true});
+            requestAnchorSyncAll();
+            scheduleRulerRefresh({skipLayout:true});
+          },
+          report:function(error){console.error(error);alert(tr("pages.failed"));}
+        });
+        pageStore.reset();
+        pageSnapshots = window.SoapyPanels.project.pageSnapshots.createPageSnapshots({
+          pages:pageStore.read, activeId:pageStore.activeId, styles:function(){return state.savedStyles;}, canonicalString:canonicalString, normalize:projectSerialization.snapshotState,
+          getBlob:function(id){return bgSourceBlobCache[String(id)];}, blobToDataUrl:blobToDataUrlAsync, sourceToDataUrl:sourceToDataUrlAsync, mimeType:projectFileContract.mimeType, validate:projectValidation.validateProjectData, maxBytes:projectValidation.PROJECT_RESOURCE_LIMITS.maxFileBytes
+        });
+        initializeContinuousPages();
+        window.SoapyPanels.debug.pages = {
+          layout:function(mode){return continuousPages.setMode(mode);},
+          direction:function(direction){return continuousPages.setDirection(direction);},
+          presentation:function(value){return pageTabsUI.setPresentation(value);},
+          navigator:function(){return pageTabsUI.inspect();},
+          showNavigator:function(value){return pageTabsUI.setVisible(value);},
+          navigatorSize:function(value){return pageTabsUI.setSize(value);},
+          moveTo:pageStore.moveTo,
+          continuous:function(){return continuousPages.inspect();},
+          scroll:function(left,top,interaction){continuousPages.scroll(left,top,interaction);},
+          activate:pageStore.activate, add:pageStore.add, rename:pageStore.rename, move:pageStore.move, remove:pageStore.remove,
+          inspect:function(){return Object.assign(pageStore.inspect(),{decodedPages:state.bg.images.length ? 1 : 0,pendingMediaLoads:guardedMediaPending,activeMedia:state.bg.images.filter(function(e){return e.gifRuntime || e.videoRuntime;}).length,historyTransitions:Array.from(pageHistoryBudget.members).reduce(function(n,m){return n+m.count();},0)});},
+          capture:function(){return pageSnapshots.capture().data;},
+          restore:function(data){projectValidation.validateProjectData(data);return pageStore.replace(data,{});}
+        };
+      }
+
+      var projectLifecycle = window.SoapyPanels.project.lifecycle.createLifecycle({
+        snapshots: projectSnapshots, getVideoCount: getSessionOnlyVideoCount
+      });
+      var allowUnloadWithoutPrompt = false;
+      var allowUnloadTimer = null;
+      var projectSafety = window.SoapyPanels.project.safety.createSafetyDialogs({
+        $: $, tr: tr, document: document, window: window,
+        requestAnimationFrame: window.requestAnimationFrame.bind(window),
+        getSessionOnlyVideoCount: getSessionOnlyVideoCount, hasUnsavedProjectChanges: hasUnsavedProjectChanges
+      });
+      var projectSafetyDialogState = projectSafety.projectSafetyDialogState;
+      function confirmSaveWithoutSessionVideos() { return projectSafety.confirmSaveWithoutSessionVideos(); }
+      function confirmDiscardUnsavedChanges(action) { return projectSafety.confirmDiscardUnsavedChanges(action); }
+
+      function takeProjectSnapshot() { return activePageSnapshots.takeProjectSnapshot(); }
+      function markProjectSaved() { if (!pageStore || pageStore.inspect().pages.length === 1) projectLifecycle.markWarningSaved(); }
+      function hasUnsavedProjectChanges() { return projectLifecycle.hasUnsavedChanges(); }
 
       function getSessionOnlyVideoCount() {
-        var images =
-          state && state.bg && Array.isArray(state.bg.images) ? state.bg.images : [];
+        var images = pageStore && pageStore.inspect().pages.length
+          ? pageStore.mediaImages()
+          : state && state.bg && Array.isArray(state.bg.images) ? state.bg.images : [];
         if (
           projectSerialization &&
           typeof projectSerialization.countSessionOnlyVideos === "function"
@@ -107681,154 +108594,6 @@ window.SoapyPanels = window.SoapyPanels || {};
         return hasUnsavedProjectChanges() || getSessionOnlyVideoCount() > 0;
       }
 
-      function getProjectSafetyFocusableElements() {
-        if (!projectSafetyDialogEl) return [];
-        return Array.prototype.slice
-          .call(
-            projectSafetyDialogEl.querySelectorAll(
-              'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-            ),
-          )
-          .filter(function (element) {
-            return !element.hidden;
-          });
-      }
-
-      function closeProjectSafetyDialog(confirmed) {
-        if (!projectSafetyDialogState.open) return;
-        var resolve = projectSafetyDialogState.resolve;
-        var returnFocus = projectSafetyDialogState.returnFocus;
-        projectSafetyDialogState.open = false;
-        projectSafetyDialogState.resolve = null;
-        projectSafetyDialogState.returnFocus = null;
-        if (projectSafetyOverlayEl) {
-          projectSafetyOverlayEl.hidden = true;
-          projectSafetyOverlayEl.setAttribute("aria-hidden", "true");
-        }
-        if (returnFocus && typeof returnFocus.focus === "function") {
-          try {
-            returnFocus.focus();
-          } catch (_e) { }
-        }
-        if (typeof resolve === "function") resolve(confirmed === true);
-      }
-
-      function handleProjectSafetyDialogKeydown(event) {
-        if (!projectSafetyDialogState.open || !event) return;
-        if (event.key === "Escape") {
-          event.preventDefault();
-          closeProjectSafetyDialog(false);
-          return;
-        }
-        if (event.key !== "Tab") return;
-        var focusable = getProjectSafetyFocusableElements();
-        if (!focusable.length) {
-          event.preventDefault();
-          if (projectSafetyDialogEl) projectSafetyDialogEl.focus();
-          return;
-        }
-        var currentIndex = focusable.indexOf(document.activeElement);
-        var direction = event.shiftKey ? -1 : 1;
-        var nextIndex = currentIndex < 0
-          ? 0
-          : (currentIndex + direction + focusable.length) % focusable.length;
-        event.preventDefault();
-        focusable[nextIndex].focus();
-      }
-
-      function showProjectSafetyDialog(options) {
-        options = options || {};
-        var title = String(options.title || "");
-        var description = String(options.description || "");
-        var continueLabel = String(options.continueLabel || tr("projectSafety.continue"));
-        if (
-          !projectSafetyOverlayEl ||
-          !projectSafetyDialogEl ||
-          !projectSafetyTitleEl ||
-          !projectSafetyDescriptionEl ||
-          !projectSafetyCancelEl ||
-          !projectSafetyContinueEl
-        ) {
-          return Promise.resolve(window.confirm(title + "\n\n" + description));
-        }
-        if (projectSafetyDialogState.open) return Promise.resolve(false);
-        projectSafetyTitleEl.textContent = title;
-        projectSafetyDescriptionEl.textContent = description;
-        projectSafetyContinueEl.textContent = continueLabel;
-        projectSafetyDialogState.open = true;
-        projectSafetyDialogState.returnFocus = document.activeElement || null;
-        projectSafetyOverlayEl.hidden = false;
-        projectSafetyOverlayEl.setAttribute("aria-hidden", "false");
-        return new Promise(function (resolve) {
-          projectSafetyDialogState.resolve = resolve;
-          requestAnimationFrame(function () {
-            if (projectSafetyDialogState.open && projectSafetyCancelEl) {
-              projectSafetyCancelEl.focus();
-            }
-          });
-        });
-      }
-
-      function getProjectSafetyActionLabel(action) {
-        if (action === "new") return tr("projectSafety.newContinue");
-        if (action === "open") return tr("projectSafety.openContinue");
-        return tr("projectSafety.closeContinue");
-      }
-
-      function getProjectSafetyVideoBodyKey(action) {
-        if (action === "new") return "projectSafety.newBody";
-        if (action === "open") return "projectSafety.openBody";
-        return "projectSafety.closeBody";
-      }
-
-      function confirmSaveWithoutSessionVideos() {
-        var videoCount = getSessionOnlyVideoCount();
-        if (!videoCount) return Promise.resolve(true);
-        return showProjectSafetyDialog({
-          title: tr("projectSafety.saveTitle"),
-          description: tr("projectSafety.saveBody", { count: videoCount }),
-          continueLabel: tr("projectSafety.saveContinue"),
-        });
-      }
-
-      function confirmDiscardUnsavedChanges(action) {
-        var hasUnsavedChanges = hasUnsavedProjectChanges();
-        var videoCount = getSessionOnlyVideoCount();
-        if (!hasUnsavedChanges && !videoCount) return Promise.resolve(true);
-        var description = videoCount
-          ? tr(getProjectSafetyVideoBodyKey(action), { count: videoCount })
-          : tr("projectSafety.unsavedBody");
-        if (videoCount && hasUnsavedChanges) {
-          description += "\n\n" + tr("projectSafety.unsavedAlso");
-        }
-        return showProjectSafetyDialog({
-          title: videoCount
-            ? tr("projectSafety.discardTitle")
-            : tr("projectSafety.unsavedTitle"),
-          description: description,
-          continueLabel: getProjectSafetyActionLabel(action),
-        });
-      }
-
-      if (projectSafetyCancelEl) {
-        projectSafetyCancelEl.addEventListener("click", function () {
-          closeProjectSafetyDialog(false);
-        });
-      }
-      if (projectSafetyContinueEl) {
-        projectSafetyContinueEl.addEventListener("click", function () {
-          closeProjectSafetyDialog(true);
-        });
-      }
-      if (projectSafetyOverlayEl) {
-        projectSafetyOverlayEl.addEventListener("click", function (event) {
-          if (event.target === projectSafetyOverlayEl) closeProjectSafetyDialog(false);
-        });
-      }
-      if (projectSafetyDialogEl) {
-        projectSafetyDialogEl.addEventListener("keydown", handleProjectSafetyDialogKeydown);
-      }
-
       function allowUnloadOnce() {
         allowUnloadWithoutPrompt = true;
         if (allowUnloadTimer) clearTimeout(allowUnloadTimer);
@@ -107837,18 +108602,23 @@ window.SoapyPanels = window.SoapyPanels || {};
         }, 1000);
       }
 
-      async function requestAppClose() {
-        if (!(await confirmDiscardUnsavedChanges("close"))) return;
-        allowUnloadOnce();
-        var api = typeof window !== "undefined" ? window.electronApi : null;
-        if (IS_ELECTRON_RUNTIME && api && typeof api.windowClose === "function") {
-          api.windowClose();
-          return;
-        }
-        if (typeof window !== "undefined" && typeof window.close === "function") {
-          window.close();
-        }
+      function requestAppClose() {
+        var api = window.electronApi;
+        if (IS_ELECTRON_RUNTIME && api && api.windowClose) return api.windowClose();
+        return finishProjectClose(false);
       }
+      var finishProjectClose = window.SoapyPanels.project.lifecycle.createCloseCoordinator({
+        canClose: function () { return !historyRestoreTask && !(pageStore && pageStore.isBusy()) && !projectLifecycle.isTransitioning() && !documentOperations.isBusy(); },
+        confirm: confirmDiscardUnsavedChanges,
+        cleanup: function () { return projectRecovery ? projectRecovery.close() : Promise.resolve(); },
+        allowUnload: allowUnloadOnce,
+        acknowledge: function (approved) { return window.electronApi.projectCloseResult(approved); },
+        closeBrowser: function () { window.close(); },
+        onFailure: function () {
+          if (projectRecoveryUI) projectRecoveryUI.status("unavailable");
+          if (projectRecovery) projectRecovery.resume();
+        }
+      });
 
       function handleBeforeUnload(event) {
         if (allowUnloadWithoutPrompt) return;
@@ -107859,6 +108629,12 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function releaseRendererResourcesOnPageHide() {
+        if (pagePreviews) pagePreviews.disableAll();
+        historyRestoreGeneration++;
+        historyRestoreQueue.length = 0;
+        if (historyRestoreController) historyRestoreController.abort();
+        cancelGuardedMediaLoads();
+        gifMedia.clearPreviews();
         var images = state && state.bg && Array.isArray(state.bg.images)
           ? state.bg.images
           : [];
@@ -107872,109 +108648,443 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       var textEditorController = null;
 
-      function applySnapshot(s) {
+      var historyRestoreQueue = [];
+      var historyRestoreTask = null;
+      var historyRestoreGeneration = 0;
+      var historyRestoreController = null;
 
-        try {
+      function waitForHistoryRestore() {
+        return historyRestoreTask || Promise.resolve();
+      }
 
-          resetTransientStateForSnapshotRestore();
-          if (textEditorController && typeof textEditorController.close === "function") {
-            textEditorController.close();
+      function disposePreparedHistory(records) {
+        (records || []).forEach(function (record) {
+          closeColorEffectBitmap(record.effectBitmap);
+          record.effectBitmap = null;
+          if (record.domImage) record.domImage.removeAttribute("src");
+          if (record.created && record.entry) {
+            // Detached resources must never remove/cancel the live entry with the same ID.
+            var id = record.entry.id;
+            record.entry.id = null;
+            releaseBackgroundEntryResources(record.entry);
+            record.entry.id = id;
           }
-          beginSnapshotRestoreRenderGuard();
+        });
+      }
 
-          var d = JSON.parse(s);
-          var expectedSensitiveSnapshot = serializeHistorySensitiveBubbles(d.bubbles);
-          var restoreFinished = false;
+      async function prepareHistoryBackgrounds(data, generation, signal = historyRestoreController.signal, layers = null) {
+        var infos = (data.bg && data.bg.images || []).map(function (info) { return Object.assign({}, info); });
+        hydrateHistoryBackgroundSources(infos);
+        var useDomImages = isPerImageDomBackgroundEnabled() && !hasPaintMaskStrokes(data.bg) &&
+          !infos.some(function (info) { return info.mediaKind === "video"; });
+        var records = [];
+        try {
+          // Serialize decode jobs; only changed entries retain additional prepared resources.
+          for (var i = 0; i < infos.length; i++) {
+            signal.throwIfAborted();
+            var info = infos[i];
+            var live = getBackgroundImageById(info.id);
+            var kind = info.mediaKind || "image";
+            var sourceBlob = kind === "video" ? bgVideoBlobCache[String(info.id)] : null;
+            var sameSource = live && (live.src === info.src ||
+              (sourceBlob && live._historySourceBlob === sourceBlob));
+            var reusable = live && (live.mediaKind || "image") === kind && sameSource;
+            var entry = reusable ? live : null;
+            var record = { entry: entry, info: info, created: !reusable };
+            records.push(record);
+            if (!entry) {
+              var src = info.src;
+              var image;
+              if (kind === "video") {
+                var blob = bgVideoBlobCache[String(info.id)];
+                if (blob) src = URL.createObjectURL(blob);
+                image = createVideoElementForSource(null, { muted: true, loop: info.videoLoop !== false });
+                // Own the video immediately, including on load/seek failure.
+                entry = { id: info.id, image: image, mediaKind: "video", videoRuntime: { video: image, objectUrl: blob ? src : null } };
+                record.entry = entry;
+                await new Promise(function (resolve, reject) {
+                  var timeout = setTimeout(function () { finish(new Error("Video restore timed out")); }, 15000);
+                  function abort() { finish(signal.reason); }
+                  signal.addEventListener("abort", abort, { once: true });
+                  function finish(error) {
+                    clearTimeout(timeout);
+                    signal.removeEventListener("abort", abort);
+                    image.removeEventListener("loadeddata", loaded);
+                    image.removeEventListener("error", failed);
+                    if (error) reject(error); else resolve();
+                  }
+                  function loaded() { finish(); }
+                  function failed() { finish(new Error("Unable to restore video")); }
+                  image.addEventListener("loadeddata", loaded);
+                  image.addEventListener("error", failed);
+                  image.src = src; image.load();
+                });
+                if (info.currentTimeMs > 0) {
+                  await new Promise(function (resolve, reject) {
+                    var timeout = setTimeout(function () { finish(new Error("Video seek timed out")); }, 15000);
+                    function abort() { finish(signal.reason); }
+                    signal.addEventListener("abort", abort, { once: true });
+                    function finish(error) {
+                      signal.removeEventListener("abort", abort);
+                      clearTimeout(timeout); image.removeEventListener("seeked", seeked);
+                      if (error) reject(error); else resolve();
+                    }
+                    function seeked() { finish(); }
+                    image.addEventListener("seeked", seeked);
+                    image.currentTime = info.currentTimeMs / 1000;
+                  });
+                }
+              } else {
+                var sticker = resolveStickerEntryReference(info.stickerId, src);
+                if (sticker && sticker.src && !/^(data:|blob:)/i.test(src)) src = sticker.src;
+                image = await gifMedia.loadImage(src, {
+                  blob: bgSourceBlobCache[String(info.id)] || null,
+                  gif: kind === "gif", signal: signal,
+                });
+              }
+              var videoRuntime = entry && entry.videoRuntime;
+              entry = addBackgroundImage(image, src, {
+                detached: true, lockCanvasSize: true,
+                overrides: Object.assign({}, info, { src: src }),
+              });
+              if (!entry) throw new Error("Unable to restore background image");
+              if (videoRuntime) entry.videoRuntime = videoRuntime;
+              record.entry = entry;
+            }
+            signal.throwIfAborted();
+            record.effectChanged = !reusable || getColorEffectSignature(entry.colorEffect) !== getColorEffectSignature(info.colorEffect);
+            if (record.effectChanged && normalizeColorEffect(info.colorEffect)) {
+              var frame = isAnimatedColorEffectEntry(entry) ? getAnimatedColorEffectFrame(entry, null) : null;
+              var effectSource = frame ? frame.source : entry.displaySource || entry.image;
+              var cached = layers && !frame && layers.effects.get(info.id);
+              if (cached && cached.signature === getColorEffectSignature(info.colorEffect)) {
+                record.effectBitmap = cached.bitmap;
+                layers.effects.delete(info.id);
+              } else {
+                record.effectBitmap = await colorEffectProcessor.process(effectSource, info.colorEffect, {
+                  key: "history-restore",
+                });
+              }
+              if (!record.effectBitmap) throw new Error("Unable to restore image effect");
+              record.effectFrame = frame;
+            }
+            signal.throwIfAborted();
+            // Decode the actual DOM source before attachment. Avoid starting new mipmaps
+            // during the atomic swap; normal LOD selection resumes on the next zoom.
+            var desired = Object.assign({}, entry, info, { colorEffect: normalizeColorEffect(info.colorEffect) });
+            var existingDom = bgDomLayerBackMap[entry.id] || bgDomLayerFrontMap[entry.id];
+            if (useDomImages && (!reusable || !existingDom) && !isGifBackground(entry) && kind === "image" && !getEffectiveColorEffect(desired) && !isStickerBackground(desired) && !hasEraseMaskStrokes(desired) && !hasPaintMaskStrokes(desired)) {
+              record.domImage = new Image();
+              record.domImage.src = entry.src;
+              await record.domImage.decode();
+            }
+            signal.throwIfAborted();
+            if (generation !== null && generation !== historyRestoreGeneration) throw new Error("History restore superseded");
+          }
+          return records;
+        } catch (error) {
+          disposePreparedHistory(records);
+          throw error;
+        }
+      }
 
-          function finishHistorySnapshotRestore() {
-            if (restoreFinished) return;
-            restoreFinished = true;
-            assertHistoryRestoreSensitiveState(
-              "restore completion",
-              expectedSensitiveSnapshot,
-            );
-            clearTransientRenderLayersForSnapshotRestore();
-            draw({ force: true });
-            requestAnimationFrame(function () {
-              try {
-                assertHistoryRestoreSensitiveState(
-                  "forced redraw",
-                  expectedSensitiveSnapshot,
-                );
-              } finally {
-                endSnapshotRestoreRenderGuard();
+      function commitHistoryBackgrounds(records) {
+        var incoming = records.map(function (record) { return record.entry; });
+        records.forEach(function (record) {
+          var entry = record.entry;
+          var info = record.info;
+          if (record.effectChanged) {
+            record.previousResources = Object.assign({}, entry, { id: null });
+            entry.colorEffectRuntime = null;
+            entry.mipmaps = null;
+            entry._mipmapsReleased = false;
+          }
+          // Keep runtime/source identity, including GIF/video playback, on reuse.
+          var src = entry.src;
+          Object.assign(entry, info);
+          entry.src = src;
+          if (isVideoBackground(entry)) entry._historySourceBlob = bgVideoBlobCache[String(entry.id)] || null;
+          entry.flipX = info.flipX === true;
+          entry.colorEffect = normalizeColorEffect(info.colorEffect);
+          entry.eraseMask = normalizeEraseMask(info.eraseMask);
+          entry.paintMask = normalizePaintMask(info.paintMask);
+          if (record.effectBitmap) {
+            var runtime = getColorEffectRuntime(entry);
+            var signature = getColorEffectSignature(entry.colorEffect);
+            if (record.effectFrame) {
+              cacheAnimatedColorEffectFrame(entry, runtime,
+                animatedPreviewCacheKey(entry, runtime, signature, record.effectFrame), signature, record.effectBitmap);
+            } else {
+              runtime.previewSource = record.effectBitmap;
+              runtime.previewSignature = signature;
+            }
+            record.effectBitmap = null;
+          }
+          if (record.created && isVideoBackground(entry)) {
+            var objectUrl = entry.videoRuntime && entry.videoRuntime.objectUrl;
+            installVideoRuntime(entry, entry.image, { objectUrl: objectUrl, muted: info.videoMuted !== false, loop: info.videoLoop !== false, primeFirstFrame: false });
+            if (info.videoPaused === false) entry.image.play().catch(function () {});
+          }
+          if (isVideoBackground(entry)) {
+            entry.image.muted = info.videoMuted !== false;
+            entry.image.loop = info.videoLoop !== false;
+          }
+          if (record.domImage) {
+            var map = entry.renderAboveBubbles ? bgDomLayerFrontMap : bgDomLayerBackMap;
+            var container = entry.renderAboveBubbles ? canvasForeground : canvasBackground;
+            map[entry.id] = record.domImage;
+            container.appendChild(record.domImage);
+            record.domImage = null;
+          }
+          cacheBackgroundHistorySrc(entry.id, entry.src);
+        });
+        state.bg.images = incoming;
+        requestGifPlaybackFrame();
+        requestVideoPlaybackFrame();
+      }
+
+      function beginHistoryVisualTransaction(records) {
+        var outgoing = state.bg.images.slice();
+        var backups = outgoing.map(function (entry) { return { entry: entry, values: Object.assign({}, entry) }; });
+        var previousData = {
+          bg: Object.assign({}, state.bg, { images: [] }), bubbles: state.bubbles,
+          selectedId: state.selectedId, selectedBgImageId: state.selectedBgImageId,
+        };
+        var backMap = Object.assign(Object.create(null), bgDomLayerBackMap);
+        var frontMap = Object.assign(Object.create(null), bgDomLayerFrontMap);
+        var oldNodes = Object.values(backMap).concat(Object.values(frontMap));
+        function releaseDetached(entry) {
+          var id = entry.id;
+          entry.id = null;
+          releaseBackgroundEntryResources(entry);
+          entry.id = id;
+        }
+        return {
+          finish: function () {
+            outgoing.forEach(function (entry) {
+              if (state.bg.images.indexOf(entry) < 0) releaseDetached(entry);
+            });
+            records.forEach(function (record) {
+              if (record.previousResources) {
+                releaseColorEffectRuntime(record.previousResources);
+                releaseBackgroundMipmapResources(record.previousResources);
+                record.previousResources = null;
+              }
+              record.created = false;
+            });
+            oldNodes.forEach(function (node) {
+              if (!node.isConnected) node.removeAttribute("src");
+            });
+          },
+          rollback: function () {
+            records.forEach(function (record) {
+              if (!record.created && record.previousResources) {
+                var id = record.entry.id;
+                record.entry.id = null;
+                releaseColorEffectRuntime(record.entry);
+                releaseBackgroundMipmapResources(record.entry);
+                record.entry.id = id;
               }
             });
-          }
+            backups.forEach(function (backup) {
+              Object.keys(backup.entry).forEach(function (key) { delete backup.entry[key]; });
+              Object.assign(backup.entry, backup.values);
+            });
+            Object.values(bgDomLayerBackMap).concat(Object.values(bgDomLayerFrontMap)).forEach(function (node) {
+              if (oldNodes.indexOf(node) < 0) { node.removeAttribute("src"); node.remove(); }
+            });
+            bgDomLayerBackMap = backMap;
+            bgDomLayerFrontMap = frontMap;
+            Object.values(backMap).forEach(function (node) { canvasBackground.appendChild(node); });
+            Object.values(frontMap).forEach(function (node) { canvasForeground.appendChild(node); });
+            state.bg.images = outgoing;
+            restorePage(previousData, false, {
+              preparedHistory: true, preserveZoom: true, preserveScroll: true,
+              preserveDockerMemory: true, preserveFileHandles: true,
+              historyRestore: true, skipDropHintUpdate: true,
+              selectedId: previousData.selectedId, selectedBgImageId: previousData.selectedBgImageId,
+            });
+            draw({ force: true });
+            if (pendingDrawFrame !== null) cancelAnimationFrame(pendingDrawFrame);
+            flushRenderFrame();
+          },
+        };
+      }
 
-          restoreProject(
-
-            {
-
-              bg: {
-
-                color: d.bg.color,
-
-                opacity: d.bg.opacity,
-
-                w: d.bg.w,
-
-                h: d.bg.h,
-
-                paintMask: d.bg.paintMask || null,
-
-                images: Array.isArray(d.bg.images) ? d.bg.images : [],
-
-                image: d.bg.imageSrc || null,
-
-                gradient: d.bg.gradient || null,
-
-              },
-
-              bubbles: d.bubbles,
-
-              savedStyles: d.savedStyles,
-
-            },
-
-            false,
-            {
-              preserveZoom: true,
-              preserveScroll: true,
-              preserveDockerMemory: true,
-              preserveFileHandles: true,
-              historyRestore: true,
-              skipDropHintUpdate: true,
-              selectedId: d.selectedId,
-              selectedBgImageId: d.selectedBgImageId,
-              onAfterPanelSync: function () {
-                assertHistoryRestoreSensitiveState(
-                  "panel sync",
-                  expectedSensitiveSnapshot,
-                );
-              },
-              onComplete: finishHistorySnapshotRestore,
-            },
-
-          );
-
-        } catch (_e) {
-          endSnapshotRestoreRenderGuard();
-          throw _e;
+      // Reuse only the lower bubble stack. Selection, foreground media,
+      // connectors and overlays are always composited for the new editor.
+      function captureSwitchLayers(page) {
+        var effects = new Map();
+        var stack = null;
+        var bytes = 0;
+        var limit = 24 * 1024 * 1024;
+        if (state.bubbles.length && bubbleTileCacheValid && !stageNeedsRender &&
+            !forceStageRender && !fastPreviewActive && !state.quickEditMode &&
+            bubbleStackCanvas.width * bubbleStackCanvas.height * 4 <= limit) {
+          stack = document.createElement("canvas");
+          stack.width = bubbleStackCanvas.width;
+          stack.height = bubbleStackCanvas.height;
+          stack.getContext("2d").drawImage(bubbleStackCanvas, 0, 0);
+          bytes += stack.width * stack.height * 4;
         }
+        return {
+          id: page.id, revision: page.revision, scale: bubbleTileCacheScale,
+          stack: stack, effects: effects, bytes: bytes,
+          transferEffects: function (outgoing) {
+            for (var entry of outgoing) {
+              var runtime = entry.colorEffectRuntime;
+              if (!runtime || isAnimatedColorEffectEntry(entry) || state.bg.images.includes(entry)) continue;
+              var bitmap = runtime.previewSource;
+              if (!bitmap || !bitmap.width || !bitmap.height) continue;
+              var size = bitmap.width * bitmap.height * 4;
+              if (this.bytes + size > limit) continue;
+              effects.set(entry.id, { signature: runtime.previewSignature, bitmap: bitmap });
+              runtime.previewSource = null;
+              this.bytes += size;
+            }
+          },
+          dispose: function () {
+            if (stack) stack.width = stack.height = 0;
+            effects.forEach(function (item) { closeColorEffectBitmap(item.bitmap); });
+            effects.clear();
+          },
+        };
+      }
 
+      function commitPageSwitch(page, prepared, outgoing) {
+        var records = prepared.records;
+        var data = page.data;
+        var previousImages = state.bg.images;
+        var retained = captureSwitchLayers(outgoing);
+        var continuous = continuousPages.enabled();
+        var oldView = continuous ? null : captureSinglePageView();
+        var transaction = beginHistoryVisualTransaction(records);
+        beginSnapshotRestoreRenderGuard();
+        try {
+          resetTransientStateForSnapshotRestore();
+          deactivateFastPreview();
+          if (arrowCurveEditor) arrowCurveEditor.close();
+          commitHistoryBackgrounds(records);
+          restorePage(data, false, {
+            preparedHistory: true, pageSwitch: true, historyRestore: true,
+            preserveFileHandles: true, preserveZoom: continuous || !!page.view,
+            selectedId: data.selectedId, selectedBgImageId: data.selectedBgImageId,
+          });
+          if (!continuous && page.view) restoreSinglePageView(page.view);
+          draw({ force: true });
+          if (pendingDrawFrame !== null) cancelAnimationFrame(pendingDrawFrame);
+          flushRenderFrame(prepared.layers);
+        } catch (error) {
+          retained.dispose();
+          transaction.rollback();
+          if (oldView) restoreSinglePageView(oldView);
+          throw error;
+        } finally {
+          endSnapshotRestoreRenderGuard();
+        }
+        retained.transferEffects(previousImages);
+        pagePreviews.retainLayers(retained);
+        try { transaction.finish(); }
+        catch (error) { console.error("Page resource cleanup failed", error); }
+      }
+
+      async function applySnapshot(s, transaction) {
+        var data = JSON.parse(s);
+        var expected = serializeHistorySensitiveBubbles(data.bubbles);
+        var generation = ++historyRestoreGeneration;
+        var prepared;
+        beginSnapshotRestoreRenderGuard();
+        resetTransientStateForSnapshotRestore();
+        historyRestoreController = new AbortController();
+        try {
+          prepared = await prepareHistoryBackgrounds(data, generation);
+          if (transaction && !transaction.isCurrent()) throw new Error("History changed during restore");
+          await new Promise(function (resolve, reject) {
+            requestAnimationFrame(function () {
+              var visualTransaction;
+              try {
+                if (generation !== historyRestoreGeneration) throw new Error("History restore superseded");
+                resetTransientStateForSnapshotRestore();
+                if (textEditorController) textEditorController.close();
+                deactivateFastPreview();
+                visualTransaction = beginHistoryVisualTransaction(prepared);
+                commitHistoryBackgrounds(prepared);
+                restorePage(data, false, {
+                  preparedHistory: true, preserveZoom: true, preserveScroll: true,
+                  preserveDockerMemory: true, preserveFileHandles: true,
+                  historyRestore: true, skipDropHintUpdate: true,
+                  selectedId: data.selectedId, selectedBgImageId: data.selectedBgImageId,
+                });
+                assertHistoryRestoreSensitiveState("history commit", expected);
+                draw({ force: true });
+                // Paint resized canvas layers and attach decoded DOM images in the
+                // same frame, even if an older fast-preview frame was pending.
+                if (pendingDrawFrame !== null) cancelAnimationFrame(pendingDrawFrame);
+                flushRenderFrame();
+                if (transaction && !transaction.commit()) throw new Error("History transaction expired");
+                try { visualTransaction.finish(); }
+                catch (cleanupError) { console.error("History resource cleanup failed", cleanupError); }
+                resolve();
+              } catch (error) {
+                try { if (visualTransaction) visualTransaction.rollback(); }
+                catch (rollbackError) { console.error("History render rollback failed", rollbackError); }
+                reject(error);
+              }
+            });
+          });
+        } finally {
+          disposePreparedHistory(prepared);
+          if (historyRestoreController) historyRestoreController.abort();
+          historyRestoreController = null;
+          endSnapshotRestoreRenderGuard();
+        }
+      }
+
+      function enqueueHistoryRestore(command) {
+        if ((pageStore && pageStore.isBusy()) || exportJobActive || documentOperations.isBusy() || projectLifecycle.isTransitioning()) return Promise.resolve();
+        if (rangeDragTarget) handleRangePointerUp();
+        historyRestoreQueue.push(command);
+        if (historyRestoreTask) return historyRestoreTask;
+        historyRestoreTask = Promise.resolve().then(async function () {
+          try {
+            if (linuxColorPicker) linuxColorPicker.close();
+            if (imageEffectsEditorState.entryId) closeImageEffectsEditor(true);
+            while (historyRestoreQueue.length) {
+              var transaction = historyStack.prepare(historyRestoreQueue.shift());
+              if (!transaction) continue;
+              try { await applySnapshot(transaction.snapshot, transaction); if (pageStore) pageStore.invalidate(); }
+              catch (error) { transaction.cancel(); throw error; }
+            }
+          } catch (error) {
+            historyRestoreQueue.length = 0;
+            console.error("History restore failed", error);
+            if (statusEl) statusEl.textContent = tr("errors.generic");
+          } finally {
+            historyRestoreTask = null;
+            if (projectLifecycle) projectLifecycle.observe();
+          }
+        });
+        return historyRestoreTask;
       }
 
       function commitHistory() {
-        historyStack.commit(takeHistorySnapshot);
+        if (pageStore) pageStore.invalidate();
+        if (isSnapshotRestoreRenderActive()) return;
+        if (!activeColorEdit) historyStack.commit(takeHistorySnapshot);
+        if (projectLifecycle && !(pageStore && pageStore.isBusy())) projectLifecycle.observe();
 
       }
 
       function scheduleCommit(delay) {
+        if (pageStore) pageStore.invalidate();
 
         if (!delay) delay = 300;
 
-        historyStack.schedule(takeHistorySnapshot, delay);
+        if (isSnapshotRestoreRenderActive()) return;
+        // A drag may pause longer than the normal 300ms typing debounce.
+        if (bubbleRangeEdit) bubbleRangeEdit.changed = true;
+        else if (!activeColorEdit) historyStack.schedule(takeHistorySnapshot, delay);
+        if (projectLifecycle && !(pageStore && pageStore.isBusy())) projectLifecycle.observe();
 
       }
 
@@ -108006,23 +109116,8 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       }
 
-      function projectUndo() {
-        if (imageEffectsEditorState.entryId) closeImageEffectsEditor(true);
-        var prev = historyStack.undo();
-        if (!prev) return;
-
-        applySnapshot(prev);
-
-      }
-
-      function projectRedo() {
-        if (imageEffectsEditorState.entryId) closeImageEffectsEditor(true);
-        var next = historyStack.redo();
-        if (!next) return;
-
-        applySnapshot(next);
-
-      }
+      function projectUndo() { return enqueueHistoryRestore("undo"); }
+      function projectRedo() { return enqueueHistoryRestore("redo"); }
 
       function handleProjectHistoryCommand(command) {
         if (command === "undo") {
@@ -108056,6 +109151,8 @@ window.SoapyPanels = window.SoapyPanels || {};
       function installUndoDebugApi() {
         window.SoapyPanels = window.SoapyPanels || {};
         window.SoapyPanels.debug = window.SoapyPanels.debug || {};
+        window.SoapyPanels.debug.alignment = { inspect: alignmentController.inspect };
+        window.SoapyPanels.debug.projectIO = { open: openProject, isBusy: function () { return documentOperations.isBusy(); } };
         window.SoapyPanels.debug.undo = {
           captureState: captureUndoDebugState,
           logState: function (label) {
@@ -108079,6 +109176,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           },
         };
         window.SoapyPanels.debug.effects = {
+          inspectStickerPreviews: function () { return stickerPreviewCache.inspect(); },
           openEditor: function (id) {
             var entry = getBackgroundImageById(id);
             if (!entry) return false;
@@ -108120,7 +109218,8 @@ window.SoapyPanels = window.SoapyPanels || {};
                 for (var ri = 0; ri < oldImages.length; ri++) {
                   releaseBackgroundEntryResources(oldImages[ri]);
                 }
-                state.bg.images = [];
+                cancelGuardedMediaLoads();
+        state.bg.images = [];
                 state.selectedBgImageId = null;
               }
               if (state && state.bg) {
@@ -108178,7 +109277,7 @@ window.SoapyPanels = window.SoapyPanels || {};
               img.onerror = function () {
                 reject(new Error("Unable to load the still-image data URL."));
               };
-              img.src = dataUrl;
+              loadGuardedMediaImage(img, dataUrl, function (image) { img = image; }, { report: false, cancel: reject });
             });
           },
           getEntries: function () {
@@ -108261,6 +109360,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                 var data = typeof snapshot === "string" ? JSON.parse(snapshot) : snapshot;
                 restoreProject(data, true, {
                   markSaved: true,
+                  onError: reject,
                   skipDropHintUpdate: true,
                   onComplete: function () {
                     resolve(window.SoapyPanels.debug.effects.getEntries());
@@ -108285,7 +109385,8 @@ window.SoapyPanels = window.SoapyPanels || {};
                 for (var ri = 0; ri < oldImages.length; ri++) {
                   releaseBackgroundEntryResources(oldImages[ri]);
                 }
-                state.bg.images = [];
+                cancelGuardedMediaLoads();
+        state.bg.images = [];
                 state.selectedBgImageId = null;
               }
               if (state && state.bg) {
@@ -108299,7 +109400,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
               var img = new Image();
               var settled = false;
-              var blob = dataUrlToBlob(dataUrl);
+              var blob = null;
 
               function fail(error) {
                 if (settled) return;
@@ -108367,17 +109468,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                 fail(new Error("Unable to load GIF data URL."));
               };
 
-              img.src = dataUrl;
-              if (typeof img.decode === "function") {
-                img.decode().then(
-                  function () {
-                    if (!settled) img.onload();
-                  },
-                  function (error) {
-                    if (!settled) fail(error);
-                  },
-                );
-              }
+              loadGuardedMediaImage(img, dataUrl, function (image) { img = image; }, { gif: true, report: false, cancel: fail });
             });
           },
           getEntries: function () {
@@ -108417,6 +109508,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                   typeof snapshot === "string" ? JSON.parse(snapshot) : snapshot;
                 restoreProject(data, true, {
                   markSaved: true,
+                  onError: reject,
                   skipDropHintUpdate: true,
                   onComplete: function () {
                     resolve(captureUndoDebugState("gif-restore"));
@@ -108428,7 +109520,24 @@ window.SoapyPanels = window.SoapyPanels || {};
             });
           },
         };
+        window.SoapyPanels.debug.colorSampler = {
+          getState: function () {
+            return {
+              activeInputId: activeCanvasColorSampler ? activeCanvasColorSampler.input.id : null,
+              width: lastCanvasSamplingSize.width,
+              height: lastCanvasSamplingSize.height,
+              bufferWidth: canvasColorSamplingSurface.width,
+              bufferHeight: canvasColorSamplingSurface.height,
+              displayWidth: canvas.width,
+              displayHeight: canvas.height,
+              logicalWidth: state.bg.w,
+              logicalHeight: state.bg.h,
+            };
+          },
+        };
         window.SoapyPanels.debug.video = {
+          togglePlayback: function (id) { return handleBackgroundVideoAction("toggle-play", id); },
+          seek: function (id, seconds) { return handleBackgroundVideoSeek(id, seconds); },
           setCanvasBackground: function (color, opacity) {
             if (!state || !state.bg) return false;
             state.bg.color = typeof color === "string" && color ? color : "#ff0000";
@@ -108455,7 +109564,8 @@ window.SoapyPanels = window.SoapyPanels || {};
                 for (var ri = 0; ri < oldImages.length; ri++) {
                   releaseBackgroundEntryResources(oldImages[ri]);
                 }
-                state.bg.images = [];
+                cancelGuardedMediaLoads();
+        state.bg.images = [];
                 state.selectedBgImageId = null;
               }
               if (state && state.bg) {
@@ -108620,6 +109730,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             return Array.prototype.slice.call(ctx.getImageData(x, y, 1, 1).data);
           },
           exportImageDataUrl: function (fmt, options) {
+            assertGifExportReady();
             var format = fmt === "jpg" || fmt === "jpeg" ? "jpg" : "png";
             var out = renderCompositeToCanvas({
               skipVideo: !!(options && options.skipVideo),
@@ -108949,9 +110060,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         var isVisible = !!show;
 
-        rulerMenuToggleButton.textContent = isVisible
-          ? tr("menu.rulers.hide")
-          : tr("menu.rulers.show");
+        i18n.bind(rulerMenuToggleButton, "textContent", function () { return isVisible ? tr("menu.rulers.hide") : tr("menu.rulers.show"); });
 
         rulerMenuToggleButton.setAttribute("aria-pressed", isVisible ? "true" : "false");
 
@@ -108963,9 +110072,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         var isVisible = !!show;
 
-        gridMenuToggleButton.textContent = isVisible
-          ? tr("menu.grid.hide")
-          : tr("menu.grid.show");
+        i18n.bind(gridMenuToggleButton, "textContent", function () { return isVisible ? tr("menu.grid.hide") : tr("menu.grid.show"); });
 
         gridMenuToggleButton.setAttribute("aria-pressed", isVisible ? "true" : "false");
 
@@ -108974,9 +110081,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       function updatePerformanceModeButton(enabled) {
         if (!perfModeToggleButton) return;
         var isOn = !!enabled;
-        perfModeToggleButton.textContent = isOn
-          ? tr("menu.performance.smooth")
-          : tr("menu.performance.fullQuality");
+        i18n.bind(perfModeToggleButton, "textContent", function () { return isOn ? tr("menu.performance.smooth") : tr("menu.performance.fullQuality"); });
         perfModeToggleButton.setAttribute("aria-pressed", isOn ? "true" : "false");
       }
 
@@ -109066,9 +110171,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         footerToggleButton.setAttribute("aria-pressed", isVisible ? "true" : "false");
 
-        footerToggleButton.textContent = isVisible
-          ? tr("menu.footer.hide")
-          : tr("menu.footer.show");
+        i18n.bind(footerToggleButton, "textContent", function () { return isVisible ? tr("menu.footer.hide") : tr("menu.footer.show"); });
 
       }
 
@@ -109080,9 +110183,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           asideToggleButton.setAttribute("aria-pressed", isCollapsed ? "false" : "true");
 
-          asideToggleButton.textContent = isCollapsed
-            ? tr("menu.aside.show")
-            : tr("menu.aside.hide");
+          i18n.bind(asideToggleButton, "textContent", function () { return isCollapsed ? tr("menu.aside.show") : tr("menu.aside.hide"); });
 
         }
 
@@ -109098,9 +110199,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           );
 
-          asideSplitToggleButton.title = isCollapsed
-            ? tr("menu.aside.showAria")
-            : tr("menu.aside.hideAria");
+          i18n.bind(asideSplitToggleButton, "title", function () { return isCollapsed ? tr("menu.aside.showAria") : tr("menu.aside.hideAria"); });
 
           asideSplitToggleButton.textContent = isCollapsed ? "<" : ">";
 
@@ -109112,9 +110211,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         var isCollapsed = !!collapsed;
         if (toolboxToggleButton) {
           toolboxToggleButton.setAttribute("aria-pressed", isCollapsed ? "false" : "true");
-          toolboxToggleButton.textContent = isCollapsed
-            ? tr("menu.toolbox.expand")
-            : tr("menu.toolbox.collapse");
+          i18n.bind(toolboxToggleButton, "textContent", function () { return isCollapsed ? tr("menu.toolbox.expand") : tr("menu.toolbox.collapse"); });
         }
         if (toolboxSplitToggleButton) {
           toolboxSplitToggleButton.setAttribute("aria-pressed", isCollapsed ? "false" : "true");
@@ -109122,9 +110219,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             "aria-label",
             isCollapsed ? tr("menu.toolbox.showAria") : tr("menu.toolbox.hideAria"),
           );
-          toolboxSplitToggleButton.title = isCollapsed
-            ? tr("menu.toolbox.showAria")
-            : tr("menu.toolbox.hideAria");
+          i18n.bind(toolboxSplitToggleButton, "title", function () { return isCollapsed ? tr("menu.toolbox.showAria") : tr("menu.toolbox.hideAria"); });
           toolboxSplitToggleButton.textContent = isCollapsed ? ">" : "<";
         }
       }
@@ -109330,6 +110425,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function getRulerOffsets() {
+        if (continuousPages && continuousPages.enabled()) return continuousPages.origin();
 
         if (!state.rulerFitImage) return { x: 0, y: 0 };
 
@@ -109356,6 +110452,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function getCanvasMargins() {
+        if (continuousPages && continuousPages.enabled()) return continuousPages.origin();
         if (isTransformOnlyZoomActive() && state) {
           return {
             x: isFinite(state.canvasOffsetX) ? state.canvasOffsetX : 0,
@@ -109378,6 +110475,12 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function layoutCanvasForZoom(opts) {
+        if (continuousPages && continuousPages.enabled()) {
+          var continuousLayout = continuousPages.layout();
+          var continuousBounds = continuousPages.bounds();
+          viewScrollMaxLeft = continuousBounds.maxLeft; viewScrollMaxTop = continuousBounds.maxTop;
+          return continuousLayout;
+        }
         var options = opts || {};
 
         var scale = state.zoom || 1;
@@ -109553,26 +110656,23 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function sizeRulers(opts) {
-
         var options = opts || {};
+        if (!rTop || !rLeft || !state.showRulers) return;
         if (!options.skipLayout) layoutCanvasForZoom();
-
-        if (!rTop || !rLeft) return;
-
-        if (!state.showRulers) return;
-
-        var wb = wrap.getBoundingClientRect();
-
-        var topWidth = Math.max(0, wb.width - 32);
-
-        var leftHeight = Math.max(0, wb.height - 24);
-
-        setupHiDPI(rTop, topWidth, 24);
-
-        setupHiDPI(rLeft, 32, leftHeight);
-
+        var width = Math.max(0, wrap.clientWidth - rTop.offsetLeft);
+        var height = Math.max(0, wrap.clientHeight - rLeft.offsetTop);
+        var dpr = window.devicePixelRatio || 1;
+        function resize(ruler, w, h) {
+          if (ruler.width !== Math.round(w * dpr) || ruler.height !== Math.round(h * dpr) ||
+              ruler.style.width !== w + "px" || ruler.style.height !== h + "px" || ruler._rulerDpr !== dpr) {
+            setupHiDPI(ruler, w, h);
+            ruler._rulerDpr = dpr;
+            rulerLastDrawKey = null;
+          }
+        }
+        resize(rTop, width, 24);
+        resize(rLeft, 32, height);
         drawRulers();
-
       }
 
       function getRulerStep(zoom, minStepPx) {
@@ -109639,8 +110739,12 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (!rTop || !rLeft || !state.showRulers) return;
 
         var colors = rulerColors;
-
         var offsets = getRulerOffsets();
+        var key = [state.zoom, getViewScrollLeft(), getViewScrollTop(), offsets.x, offsets.y,
+          state.bg.w, state.bg.h, state.rulerFitImage, rTop.width, rLeft.height,
+          window.devicePixelRatio, colors.bg, colors.edge, colors.text, colors.tick].join("|");
+        if (rulerLastDrawKey === key) return;
+        rulerLastDrawKey = key;
 
         var z = state.zoom,
 
@@ -109730,6 +110834,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         gt.font = '10px "Kalam Local", "Kalam", Arial, sans-serif';
 
+        gt.beginPath();
         for (var x = startX; x <= endX; x += step) {
 
           if (state.rulerFitImage && x > state.bg.w + 1e-6) break;
@@ -109738,13 +110843,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           var isMajor = Math.abs(x / major - Math.round(x / major)) < 1e-6;
 
-          gt.beginPath();
-
           gt.moveTo(Math.round(xPx) + 0.5, hT - (isMajor ? 10 : 6) + 0.5);
 
           gt.lineTo(Math.round(xPx) + 0.5, hT + 0.5);
-
-          gt.stroke();
 
           if (isMajor) {
 
@@ -109753,6 +110854,8 @@ window.SoapyPanels = window.SoapyPanels || {};
           }
 
         }
+
+        gt.stroke();
 
         var startY = (st - offsetY) / z,
 
@@ -109780,6 +110883,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         gl.font = '10px "Kalam Local", "Kalam", Arial, sans-serif';
 
+        gl.beginPath();
         for (var y = startY; y <= endY; y += step) {
 
           if (state.rulerFitImage && y > state.bg.h + 1e-6) break;
@@ -109788,13 +110892,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
           var isMaj = Math.abs(y / major - Math.round(y / major)) < 1e-6;
 
-          gl.beginPath();
-
           gl.moveTo(32 - (isMaj ? 10 : 6) + 0.5, Math.round(yPx) + 0.5);
 
           gl.lineTo(32 + 0.5, Math.round(yPx) + 0.5);
-
-          gl.stroke();
 
           if (isMaj) {
 
@@ -109816,36 +110916,15 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         }
 
+        gl.stroke();
         gl.restore();
 
       }
 
-      var rulerResizeScheduled = false;
-
       function scheduleRulerRefresh(opts) {
-
-        if (!state || !state.showRulers) return;
-
-        if (rulerResizeScheduled) return;
-
-        rulerResizeScheduled = true;
-
-        var options = opts || null;
-
-        var raf = window.requestAnimationFrame || function (cb) {
-
-          return setTimeout(cb, 16);
-
-        };
-
-        raf(function () {
-
-          rulerResizeScheduled = false;
-
-          sizeRulers(options || undefined);
-
-        });
-
+        rulerNeedsSize = true;
+        rulerNeedsLayout = rulerNeedsLayout || !(opts && opts.skipLayout);
+        requestRulerDraw();
       }
 
       function isPointerOnScrollerScrollbar(e) {
@@ -109939,7 +111018,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function isRangeInputTarget(target) {
-        if (!target) return false;
+        if (!target || target.classList.contains('continuous-scrollbar')) return false;
         if (target.tagName !== "INPUT") return false;
         return target.type === "range";
       }
@@ -109981,7 +111060,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       function handleRangePointerDown(e) {
         var target = e.target;
         if (e.button !== 0) return;
-        if (!isRangeInputTarget(target) || target.disabled) return;
+        if (!isRangeInputTarget(target) || target.disabled || rangeDragTarget) return;
         rangeDragPointerId = e.pointerId;
         rangeDragTarget = target;
         if (target.setPointerCapture) {
@@ -109990,6 +111069,10 @@ window.SoapyPanels = window.SoapyPanels || {};
           } catch (_e) { }
         }
         if (target.focus) target.focus();
+        if (target.dataset.bubbleProperty) {
+          historyStack.flushPending();
+          bubbleRangeEdit = { bubble: getSelected(), changed: false };
+        }
         applyRangePointerValue(target, e.clientX);
         e.preventDefault();
       }
@@ -109998,6 +111081,10 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (rangeDragPointerId === null) return;
         if (e.pointerId !== rangeDragPointerId) return;
         if (!rangeDragTarget || rangeDragTarget.disabled) return;
+        if (bubbleRangeEdit && bubbleRangeEdit.bubble !== getSelected()) {
+          handleRangePointerUp(e);
+          return;
+        }
         applyRangePointerValue(rangeDragTarget, e.clientX);
         e.preventDefault();
       }
@@ -110013,9 +111100,12 @@ window.SoapyPanels = window.SoapyPanels || {};
         }
         rangeDragPointerId = null;
         rangeDragTarget = null;
-        if (target) {
+        if (target && (!bubbleRangeEdit || (bubbleRangeEdit.changed && bubbleRangeEdit.bubble === getSelected()))) {
           target.dispatchEvent(new Event("change", { bubbles: true }));
         }
+        var edit = bubbleRangeEdit;
+        bubbleRangeEdit = null;
+        if (edit && edit.changed) commitHistory();
       }
 
       // Cache scroller bounds for wheel zoom gestures so we don't force layout on every rAF-tick.
@@ -110043,6 +111133,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       // Wheel zoom can fire many events per frame (especially on touchpads). Avoid layout
       // reads here; `setZoom()` will translate `clientX/Y` to viewport coords once per frame.
       function wheelZoom(e) {
+        if (continuousPages && continuousPages.wheel(e)) return;
         if (!state || !scroller) return;
         e.preventDefault();
 
@@ -110097,11 +111188,26 @@ window.SoapyPanels = window.SoapyPanels || {};
       drawRulers();
 
       commitHistory();
-      markProjectSaved();
+      initializePageTabs();
+      projectLifecycle.initialize();
 
       scroller.addEventListener("scroll", handleScrollerScroll);
 
-      window.addEventListener("resize", sizeRulers);
+      window.addEventListener("resize", function () { scheduleRulerRefresh(); });
+      if (typeof ResizeObserver !== "undefined") {
+        var rulerViewportObserver = new ResizeObserver(function () { scheduleRulerRefresh(); });
+        rulerViewportObserver.observe(wrap);
+        rulerViewportObserver.observe(scroller);
+        window.addEventListener("pagehide", function () { rulerViewportObserver.disconnect(); }, { once: true });
+      }
+      function watchRulerPixelRatio() {
+        var query = window.matchMedia("(resolution: " + window.devicePixelRatio + "dppx)");
+        query.addEventListener("change", function () {
+          scheduleRulerRefresh({ skipLayout: true });
+          watchRulerPixelRatio();
+        }, { once: true });
+      }
+      watchRulerPixelRatio();
       window.addEventListener("resize", syncCanvasFooterHeight);
       window.addEventListener("beforeunload", handleBeforeUnload);
       window.addEventListener("pagehide", releaseRendererResourcesOnPageHide, { once: true });
@@ -110111,6 +111217,9 @@ window.SoapyPanels = window.SoapyPanels || {};
       window.addEventListener("pointermove", handleRangePointerMove, true);
       window.addEventListener("pointerup", handleRangePointerUp, true);
       window.addEventListener("pointercancel", handleRangePointerUp, true);
+      window.addEventListener("blur", function () {
+        if (rangeDragTarget) handleRangePointerUp();
+      });
 
       scroller.addEventListener("wheel", wheelZoom, { passive: false });
 
@@ -110394,6 +111503,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         for (var i = 0; i < menus.length; i++) {
 
+          menus[i].closeSubmenu();
           menus[i].drop.hidden = true;
 
           menus[i].btn.setAttribute("aria-expanded", "false");
@@ -110403,33 +111513,135 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function setupMenu(btnSel, dropSel) {
-
-        var btn = $(btnSel),
-
-          drop = $(dropSel);
-
-        function open(show) {
-
-          drop.hidden = !show;
-
-          btn.setAttribute("aria-expanded", String(show));
-
+        var btn = $(btnSel), drop = $(dropSel);
+        btn.setAttribute("aria-haspopup", "true");
+        btn.setAttribute("aria-controls", drop.id);
+        var submenu = null;
+        function items(container) {
+          container = container || drop;
+          return Array.from(container.querySelectorAll("button.mi, summary.mi")).filter(function (item) {
+            return item.closest(".dropdown") === container && !item.disabled &&
+              item.getAttribute("aria-disabled") !== "true" && item.getClientRects().length;
+          });
         }
-
-        btn.addEventListener("click", function (e) {
-
-          e.stopPropagation();
-
-          var show = drop.hidden;
-
-          closeDropdowns();
-
-          open(show);
-
+        function closeSubmenu(restoreFocus) {
+          if (!submenu) return;
+          var trigger = submenu.trigger;
+          submenu.panel.hidden = true;
+          submenu.panel.style.removeProperty("width");
+          submenu.panel.style.removeProperty("left");
+          submenu.panel.style.removeProperty("top");
+          trigger.setAttribute("aria-expanded", "false");
+          submenu = null;
+          if (restoreFocus) trigger.focus({ preventScroll: true });
+        }
+        function positionSubmenu() {
+          if (!submenu || isMobileMenuMode()) return;
+          var bounds = drop.getBoundingClientRect();
+          var anchor = submenu.trigger.getBoundingClientRect();
+          if (anchor.bottom <= bounds.top || anchor.top >= bounds.bottom) {
+            closeSubmenu(true);
+            return;
+          }
+          var panel = submenu.panel;
+          var margin = 8, gap = 4;
+          var right = window.innerWidth - bounds.right - gap - margin;
+          var left = bounds.left - gap - margin;
+          var onLeft = right < 260 && left > right;
+          panel.style.width = Math.min(260, onLeft ? left : right) + "px";
+          panel.style.left = (onLeft ? bounds.left - gap - panel.offsetWidth : bounds.right + gap) + "px";
+          panel.style.top = Math.max(margin, Math.min(anchor.top - 7, window.innerHeight - panel.offsetHeight - margin)) + "px";
+        }
+        function showSubmenu(trigger) {
+          closeSubmenu();
+          var panel = document.getElementById(trigger.getAttribute("aria-controls"));
+          submenu = { trigger: trigger, panel: panel };
+          trigger.setAttribute("aria-expanded", "true");
+          panel.hidden = false;
+          positionSubmenu();
+          var selected = panel.querySelector('[aria-pressed="true"]') || items(panel)[0];
+          if (selected) selected.focus({ preventScroll: !isMobileMenuMode() });
+        }
+        drop.querySelectorAll(".submenu-trigger").forEach(function (trigger) {
+          var panel = document.getElementById(trigger.getAttribute("aria-controls"));
+          trigger.addEventListener("click", function (event) {
+            event.stopPropagation();
+            if (submenu && submenu.trigger === trigger) closeSubmenu(true);
+            else showSubmenu(trigger);
+          });
+          panel.addEventListener("click", function (event) {
+            if (!event.target.closest("button.mi")) return;
+            event.stopPropagation();
+            closeAllMenus();
+            if (!isMobileMenuMode()) btn.focus({ preventScroll: true });
+          });
         });
-
-        menus.push({ btn: btn, drop: drop });
-
+        drop.addEventListener("scroll", positionSubmenu);
+        // Collapsing an inline section on pointer focus would move the next
+        // button between pointerdown and click in the narrow menu drawer.
+        drop.addEventListener("focusin", function (event) {
+          if (submenu && submenu.trigger !== event.target &&
+              !submenu.panel.contains(event.target) && event.target.matches(":focus-visible"))
+            closeSubmenu();
+        });
+        drop.addEventListener("click", function () { closeSubmenu(); });
+        function open(show) {
+          drop.hidden = !show;
+          btn.setAttribute("aria-expanded", String(show));
+          drop.style.left = "";
+          if (show && !isMobileMenuMode()) {
+            var overflow = drop.getBoundingClientRect().right - (window.innerWidth - 12);
+            if (overflow > 0) drop.style.left = -overflow + "px";
+          }
+        }
+        btn.addEventListener("click", function (event) {
+          event.stopPropagation();
+          var show = drop.hidden;
+          closeDropdowns();
+          open(show);
+        });
+        btn.addEventListener("keydown", function (event) {
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+          event.preventDefault();
+          closeDropdowns();
+          open(true);
+          var available = items();
+          var target = event.key === "ArrowUp" ? available[available.length - 1] : available[0];
+          if (target) target.focus();
+        });
+        drop.addEventListener("keydown", function (event) {
+          if (event.key === "ArrowRight" && event.target.matches(".submenu-trigger")) {
+            event.preventDefault();
+            event.stopPropagation();
+            showSubmenu(event.target);
+            return;
+          }
+          if (submenu && (event.key === "ArrowLeft" || event.key === "Escape")) {
+            event.preventDefault();
+            event.stopPropagation();
+            closeSubmenu(true);
+            return;
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            open(false);
+            btn.focus();
+            return;
+          }
+          var available = items(submenu && submenu.panel.contains(event.target) ? submenu.panel : drop);
+          var index = available.indexOf(document.activeElement);
+          var next = -1;
+          if (event.key === "Home") next = 0;
+          else if (event.key === "End") next = available.length - 1;
+          else if (event.key === "ArrowDown") next = (index + 1) % available.length;
+          else if (event.key === "ArrowUp") next = (index - 1 + available.length) % available.length;
+          if (next >= 0 && available[next]) {
+            event.preventDefault();
+            available[next].focus();
+          }
+        });
+        menus.push({ btn: btn, drop: drop, closeSubmenu: closeSubmenu });
       }
 
       function closeAllMenus() {
@@ -110870,7 +112082,30 @@ window.SoapyPanels = window.SoapyPanels || {};
       })();
 
       async function newProject() {
-        if (!(await confirmDiscardUnsavedChanges("new"))) return;
+        await waitForHistoryRestore();
+        if ((pageStore && pageStore.isBusy()) || documentOperations.isBusy() || (projectRecoveryUI && projectRecoveryUI.isLocked())) return false;
+        return projectLifecycle.newProject(confirmDiscardUnsavedChanges, resetProjectContent);
+      }
+      function cancelColorInteractionsForProjectReplacement() {
+        if (linuxColorPicker) linuxColorPicker.close({ discardPending: true, restoreFocus: false });
+        cancelCanvasColorSampling(false);
+        pendingFooterBgColor = null;
+        clearFooterBgColorThrottleTimer();
+        if (colorPreviewState.raf !== null) cancelAnimationFrame(colorPreviewState.raf);
+        colorPreviewState.raf = null;
+        colorPreviewState.active = false;
+        colorPreviewState.needsBackground = false;
+      }
+      function resetProjectContent() {
+        if (pageStore && pageStore.isBusy()) return;
+        cancelColorInteractionsForProjectReplacement();
+        cancelPendingHistoryCommitTimers();
+        resetTransientStateForSnapshotRestore();
+        clearPaintBrushPreview();
+        clearOpacityBrushPreview();
+        invalidateDragStageCache();
+        state.bg.paintMask = { strokes: [] };
+        clearBubbleAlignment();
 
         if (imageEffectsEditorState.entryId) closeImageEffectsEditor(true);
 
@@ -110885,7 +112120,9 @@ window.SoapyPanels = window.SoapyPanels || {};
             releaseBackgroundEntryResources(state.bg.images[oldBgIdx]);
           }
         }
+        cancelGuardedMediaLoads();
         state.bg.images = [];
+        bgHistorySrcCache = Object.create(null);
         bgSourceBlobCache = Object.create(null);
         bgVideoBlobCache = Object.create(null);
 
@@ -110928,10 +112165,10 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         rebuildAnchors();
 
-        if (statusEl) statusEl.textContent = "New project";
+        if (statusEl) i18n.setText(statusEl, "ui.new_project");
 
         resetHistoryToCurrentSnapshot();
-        markProjectSaved();
+        if (pageStore) pageStore.reset();
 
       }
 
@@ -110961,7 +112198,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
                 var message =
 
-                  err && err.message ? err.message : "An unexpected error occurred.";
+                  tr("errors.generic");
 
                 alert(message);
 
@@ -111101,6 +112338,13 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function updateEditionUi() {
+        var termsButton = document.getElementById("mi-help-terms");
+        if (termsButton) {
+          termsButton.setAttribute("data-i18n", HELP_DOCS.terms.titleKey);
+          i18n.bind(termsButton, "textContent", function () { return tr(HELP_DOCS.terms.titleKey); });
+        }
+        var licensesButton = document.getElementById("mi-help-licenses");
+        if (licensesButton) licensesButton.hidden = appEdition === "linux-community";
         var monetizationButton = document.getElementById("mi-help-monetization");
         if (monetizationButton) {
           monetizationButton.hidden = !appCapabilities.storePurchasesEnabled;
@@ -111108,7 +112352,12 @@ window.SoapyPanels = window.SoapyPanels || {};
       }
 
       function applyRendererAppState(state) {
+        var previousEdition = appEdition;
         var source = state && typeof state === "object" ? state : {};
+        if (source.helpDocuments) {
+          HELP_DOCS.privacy = source.helpDocuments.privacy;
+          HELP_DOCS.terms = source.helpDocuments.terms;
+        }
         if (typeof source.edition === "string" && source.edition) {
           appEdition = source.edition;
         }
@@ -111121,6 +112370,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           );
         }
         updateEditionUi();
+        if (appEdition !== previousEdition) refreshStickerLibrary();
         return source;
       }
 
@@ -111475,9 +112725,17 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (next && helpDialogEl && typeof helpDialogEl.focus === "function") {
           setTimeout(function () {
             try {
-              helpDialogEl.focus();
+              var selectedDock = currentHelpOverlayKind === "dock-layouts" && helpDialogContentEl.querySelector('[aria-checked="true"]');
+              (selectedDock || helpDialogEl).focus();
             } catch (_e) { }
           }, 0);
+        }
+        if (!next && appEdition === "linux-community" && currentHelpOverlayKind === "terms") {
+          var helpMenu = document.getElementById("menu-help");
+          if (helpMenu) helpMenu.focus();
+        }
+        if (!next && currentHelpOverlayKind === "dock-layouts") {
+          document.getElementById("menu-view").focus();
         }
         if (resumeMp4Settings) {
           setTimeout(resumeMp4ExportSettingsAfterMonetization, 0);
@@ -111519,12 +112777,14 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function getHelpDocSrc(fileName) {
         if (!fileName) return "";
-        if (IS_ELECTRON_RUNTIME) return "app://docs/" + fileName;
-        return "docs/" + fileName;
+        return new URL("docs/" + fileName, document.baseURI).href;
       }
 
       function renderHelpDoc(doc) {
         if (!doc) return "";
+        if (doc.id === "terms" && appEdition === "linux-community") {
+          return renderLinuxLicenses(doc);
+        }
         var docSrc = getHelpDocSrc(doc.fileName);
         var openLabel = IS_ELECTRON_RUNTIME
           ? tr("help.openSystem")
@@ -111557,6 +112817,82 @@ window.SoapyPanels = window.SoapyPanels || {};
           escapeHtml(tr(doc.titleKey)) +
           '"></iframe>')
         );
+      }
+
+      function renderLinuxLicenses(doc) {
+        return '<div class="help-license-tabs" role="tablist" aria-label="' + escapeHtml(tr(doc.titleKey)) + '">' +
+          '<button type="button" id="help-license-overview-tab" role="tab" aria-controls="help-license-overview" aria-selected="true" data-license-tab="overview">' + escapeHtml(tr("help.licenseOverview")) + '</button>' +
+          '<button type="button" id="help-license-full-tab" role="tab" aria-controls="help-license-full" aria-selected="false" tabindex="-1" data-license-tab="full">' + escapeHtml(tr("help.licenseFull")) + '</button></div>' +
+          '<section id="help-license-overview" role="tabpanel" aria-labelledby="help-license-overview-tab">' +
+          '<div class="help-doc-actions"><button type="button" class="help-doc-open" data-help-doc-open="terms">' + escapeHtml(tr("help.openSystem")) + '</button></div>' +
+          '<iframe class="help-doc-frame" src="' + getHelpDocSrc(doc.fileName) + '" title="' + escapeHtml(tr(doc.titleKey)) + '"></iframe></section>' +
+          '<section id="help-license-full" role="tabpanel" aria-labelledby="help-license-full-tab" hidden>' +
+          '<div class="help-doc-actions"><button type="button" class="help-doc-open" data-help-doc-open="licenses">' + escapeHtml(tr("help.openTextEditor")) + '</button></div>' +
+          '<pre class="help-license-text" tabindex="0" aria-label="' + escapeHtml(tr("help.licenseFull")) + '" aria-busy="true"></pre>' +
+          '<p class="help-license-status" role="status">' + escapeHtml(tr("help.licenseLoading")) + '</p>' +
+          '<button type="button" data-license-retry hidden>' + escapeHtml(tr("help.licenseRetry")) + '</button></section>';
+      }
+
+      function attachLinuxLicenseActions() {
+        var root = helpDialogContentEl;
+        var tabs = Array.from(root.querySelectorAll("[data-license-tab]"));
+        if (!tabs.length) return;
+        var text = root.querySelector(".help-license-text");
+        var status = root.querySelector(".help-license-status");
+        var retry = root.querySelector("[data-license-retry]");
+        var loading = false;
+        var loaded = false;
+        function loadNotices() {
+          if (loading || loaded) return;
+          loading = true;
+          retry.hidden = true;
+          text.setAttribute("aria-busy", "true");
+          i18n.setText(status, "help.licenseLoading");
+          fetch(getHelpDocSrc("legal/OPEN_SOURCE_NOTICES.txt"))
+            .then(function (response) {
+              if (!response.ok) throw new Error("Unable to read bundled notices");
+              return response.text();
+            })
+            .then(function (contents) {
+              if (!text.isConnected) return;
+              // License contents are plain text, never executable markup.
+              text.textContent = contents;
+              status.textContent = "";
+              loaded = true;
+            })
+            .catch(function () {
+              if (!text.isConnected) return;
+              i18n.setText(status, "help.licenseLoadError");
+              retry.hidden = false;
+            })
+            .finally(function () {
+              loading = false;
+              text.setAttribute("aria-busy", "false");
+            });
+        }
+        function select(tab) {
+          tabs.forEach(function (button) {
+            var selected = button === tab;
+            button.setAttribute("aria-selected", String(selected));
+            button.tabIndex = selected ? 0 : -1;
+            root.querySelector("#" + button.getAttribute("aria-controls")).hidden = !selected;
+          });
+          if (tab.getAttribute("data-license-tab") === "full") loadNotices();
+        }
+        tabs.forEach(function (tab, index) {
+          tab.addEventListener("click", function () { select(tab); });
+          tab.addEventListener("keydown", function (event) {
+            var next;
+            if (event.key === "ArrowRight" || event.key === "ArrowLeft") next = tabs[1 - index];
+            else if (event.key === "Home") next = tabs[0];
+            else if (event.key === "End") next = tabs[tabs.length - 1];
+            if (!next) return;
+            event.preventDefault();
+            next.focus();
+            select(next);
+          });
+        });
+        retry.addEventListener("click", loadNotices);
       }
 
       function renderSupportLinks() {
@@ -111603,24 +112939,25 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function attachHelpDocActions(doc) {
         if (!doc || !helpDialogContentEl) return;
-        var btn = helpDialogContentEl.querySelector("[data-help-doc-open]");
-        if (!btn) return;
-        btn.addEventListener("click", function () {
-          var api = window.electronApi;
-          if (!api || typeof api.openHelpDoc !== "function") return;
-          api
-            .openHelpDoc(doc.id)
-            .then(function (result) {
-              if (result && result.ok === false) {
-                console.error(result.error || tr("help.openError"));
+        helpDialogContentEl.querySelectorAll("[data-help-doc-open]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            var api = window.electronApi;
+            if (!api || typeof api.openHelpDoc !== "function") return;
+            api
+              .openHelpDoc(btn.getAttribute("data-help-doc-open"))
+              .then(function (result) {
+                if (result && result.ok === false) {
+                  console.error(result.error || tr("help.openError"));
+                  alert(tr("help.openError"));
+                }
+              })
+              .catch(function (err) {
+                console.error(err);
                 alert(tr("help.openError"));
-              }
-            })
-            .catch(function (err) {
-              console.error(err);
-              alert(tr("help.openError"));
-            });
+              });
+          });
         });
+        attachLinuxLicenseActions();
       }
 
       function getAvailableLocaleIds() {
@@ -111674,7 +113011,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       function updateLanguageMenuButton() {
         var button = $("#mi-lang");
         if (!button) return;
-        button.textContent = tr("language.menu", {
+        i18n.setText(button, "language.menu", {
           language: getLanguageDisplayName(getCurrentLocale()),
         });
       }
@@ -111691,7 +113028,6 @@ window.SoapyPanels = window.SoapyPanels || {};
               setHelpOverlayVisible(false);
               return;
             }
-            openHelpOverlay("language");
           });
         });
       }
@@ -111720,7 +113056,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             "<br /><strong>" +
             escapeHtml(tr("help.releaseDate")) +
             "</strong> " +
-            escapeHtml(APP_RELEASE_DATE) +
+            escapeHtml(new Date(APP_RELEASE_DATE).toLocaleDateString(i18n.getCatalog(getCurrentLocale()).lang)) +
             "</p>" +
             "<p>" +
             escapeHtml(tr("help.aboutDescription")) +
@@ -111779,6 +113115,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             "<li>" + tr("help.shortcut.copy") + "</li>" +
             "<li>" + tr("help.shortcut.paste") + "</li>" +
             "<li>" + tr("help.shortcut.delete") + "</li>" +
+            "<li>" + escapeHtml(tr("alignment.shortcut")) + "</li>" +
             "</ul>" +
             "<h3>" +
             escapeHtml(tr("help.view")) +
@@ -111863,6 +113200,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       });
 
       function refreshLocalizedUiAfterLocaleChange() {
+        if (projectRecoveryUI) projectRecoveryUI.refreshStatus();
         updateLanguageMenuButton();
         updateThemeMenuButton();
         updateLockBgImagesButton();
@@ -111879,6 +113217,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         refreshSavedStyleControls();
         refreshStickerLibrary();
         refreshStickerLayerList();
+        refreshBackgroundImageList();
+        if (gradientOverlay && !gradientOverlay.hidden) renderGradientStops();
         if (window.soapyAds && typeof window.soapyAds.refreshLocale === "function") {
           window.soapyAds.refreshLocale();
         }
@@ -112131,9 +113471,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         if (!btn) return;
         Promise.resolve(getFullscreenModeActive()).then(function (active) {
           btn.setAttribute("aria-pressed", active ? "true" : "false");
-          btn.textContent = active
-            ? tr("menu.fullscreen.exit")
-            : tr("menu.fullscreen.enter");
+          i18n.bind(btn, "textContent", function () { return active ? tr("menu.fullscreen.exit") : tr("menu.fullscreen.enter"); });
         });
       }
 
@@ -112225,9 +113563,10 @@ window.SoapyPanels = window.SoapyPanels || {};
       var themePreferenceKey = "sp.theme";
       var themeFreeFallbackKey = "sp.theme.freeFallback";
       var STARTUP_PREMIUM_THEME_WAIT_MS = 1500;
-      var desiredThemeName = "light";
-      var freeFallbackThemeName = "light";
-      var activeThemeName = "light";
+      var defaultThemeName = themeHelpers.DEFAULT_THEME_ID;
+      var desiredThemeName = defaultThemeName;
+      var freeFallbackThemeName = defaultThemeName;
+      var activeThemeName = defaultThemeName;
 
       function getSystemTheme() {
         if (
@@ -112249,14 +113588,11 @@ window.SoapyPanels = window.SoapyPanels || {};
 
       function getThemeDisplayName(themeName) {
         var theme = getThemeDefinition(themeName);
-        return theme ? tr(theme.labelKey) : tr("themes.light");
+        return tr((theme || themeHelpers.getTheme(defaultThemeName)).labelKey);
       }
 
       function normalizeThemeName(themeName) {
-        if (themeHelpers && typeof themeHelpers.normalizeThemeId === "function") {
-          return themeHelpers.normalizeThemeId(themeName, getSystemTheme()) || "light";
-        }
-        return themeName === "dark" ? "dark" : "light";
+        return themeHelpers.normalizeThemeId(themeName, getSystemTheme()) || defaultThemeName;
       }
 
       function hasPremiumThemeAccess() {
@@ -112283,7 +113619,7 @@ window.SoapyPanels = window.SoapyPanels || {};
       function updateThemeMenuButton() {
         var button = document.getElementById("mi-theme-chooser");
         if (!button) return;
-        button.textContent = tr("menu.chooseThemeCurrent", {
+        i18n.setText(button, "menu.chooseThemeCurrent", {
           theme: getThemeDisplayName(activeThemeName),
         });
       }
@@ -112409,9 +113745,13 @@ window.SoapyPanels = window.SoapyPanels || {};
           "</span>" +
           '<span class="theme-card-details"><strong>' +
           escapeHtml(getThemeDisplayName(theme.id)) +
-          '</strong><span class="theme-card-access">' +
-          escapeHtml(theme.plusOnly ? tr("themes.plusBadge") : tr("themes.freeBadge")) +
-          '</span><span class="theme-card-status">' +
+          '</strong>' +
+          (appCapabilities.storePurchasesEnabled
+            ? '<span class="theme-card-access">' +
+              escapeHtml(theme.plusOnly ? tr("themes.plusBadge") : tr("themes.freeBadge")) +
+              '</span>'
+            : '') +
+          '<span class="theme-card-status">' +
           escapeHtml(statusText) +
           "</span></span>" +
           "</button>"
@@ -112508,6 +113848,14 @@ window.SoapyPanels = window.SoapyPanels || {};
         });
       }
 
+      function renderDockLayoutPreview(layout) {
+        var tab = '<span class="dock-preview-tab"><i></i><b></b></span>';
+        var row = '<span class="dock-preview-row">' + tab + tab + tab + '</span>';
+        return '<span class="dock-preview dock-preview-' + layout + '" aria-hidden="true">' +
+          (layout === "modern" ? '<span class="dock-preview-strip"><span>‹</span>' + row + '<span>›</span></span>' : row + row) +
+          '<span class="dock-preview-panel"><i></i><i></i><i></i></span></span>';
+      }
+
       function renderDockLayoutBody() {
         var helpers = window.SoapyPanels && window.SoapyPanels.ui && window.SoapyPanels.ui.dockLayouts;
         var definitions = helpers && typeof helpers.getDockLayouts === "function" ? helpers.getDockLayouts() : [];
@@ -112515,13 +113863,13 @@ window.SoapyPanels = window.SoapyPanels || {};
           var selected = activeDockLayoutName === layout.id;
           return '<button type="button" class="dock-layout-option' + (selected ? " is-selected" : "") +
             '" role="radio" aria-checked="' + (selected ? "true" : "false") +
-            '" data-dock-layout-option="' + escapeHtml(layout.id) + '">' +
+            '" tabindex="' + (selected ? '0' : '-1') + '" data-dock-layout-option="' + escapeHtml(layout.id) + '">' +
+            renderDockLayoutPreview(layout.id) +
             '<span class="dock-layout-option-title">' + escapeHtml(tr(layout.labelKey)) + "</span>" +
             '<span class="dock-layout-option-description">' + escapeHtml(tr(layout.descriptionKey)) + "</span>" +
             "</button>";
         }).join("");
-        return '<p class="theme-gallery-description">' + escapeHtml(tr("dockLayouts.description")) + "</p>" +
-          '<div class="dock-layout-gallery" role="radiogroup" aria-label="' + escapeHtml(tr("dockLayouts.optionsAria")) + '">' +
+        return '<div class="dock-layout-gallery" role="radiogroup" aria-label="' + escapeHtml(tr("dockLayouts.optionsAria")) + '">' +
           cards + "</div>";
       }
 
@@ -112531,13 +113879,8 @@ window.SoapyPanels = window.SoapyPanels || {};
           var selected = button.getAttribute("data-dock-layout-option") === activeDockLayoutName;
           button.classList.toggle("is-selected", selected);
           button.setAttribute("aria-checked", selected ? "true" : "false");
+          button.tabIndex = selected ? 0 : -1;
         });
-      }
-
-      function rerenderDockLayoutGallery() {
-        if (!helpDialogContentEl || currentHelpOverlayKind !== "dock-layouts") return;
-        helpDialogContentEl.innerHTML = renderDockLayoutBody();
-        attachDockLayoutActions();
       }
 
       function attachDockLayoutActions() {
@@ -112545,7 +113888,19 @@ window.SoapyPanels = window.SoapyPanels || {};
         Array.prototype.forEach.call(helpDialogContentEl.querySelectorAll("[data-dock-layout-option]"), function (button) {
           button.addEventListener("click", function () {
             applyDockLayout(button.getAttribute("data-dock-layout-option") || "modern");
-            rerenderDockLayoutGallery();
+            refreshDockLayoutGalleryState();
+          });
+          button.addEventListener("keydown", function (event) {
+            var keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
+            if (keys.indexOf(event.key) === -1) return;
+            event.preventDefault();
+            event.stopPropagation();
+            var cards = Array.prototype.slice.call(helpDialogContentEl.querySelectorAll("[data-dock-layout-option]"));
+            var index = cards.indexOf(button);
+            var next = event.key === "Home" ? 0 : event.key === "End" ? cards.length - 1 :
+              (index + (event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1) + cards.length) % cards.length;
+            cards[next].click();
+            cards[next].focus();
           });
         });
       }
@@ -112649,12 +114004,23 @@ window.SoapyPanels = window.SoapyPanels || {};
       });
 
       on("#mi-help-privacy", function () {
-        openHelpOverlay("privacy");
+        openEditionHelpDocument("privacy");
       });
 
       on("#mi-help-terms", function () {
-        openHelpOverlay("terms");
+        openEditionHelpDocument("terms");
       });
+
+      function openEditionHelpDocument(kind) {
+        if (!IS_ELECTRON_RUNTIME) return openHelpOverlay(kind);
+        getStartupState().then(function (state) {
+          if (!state.helpDocuments || !state.helpDocuments[kind]) {
+            alert(tr("help.openError"));
+            return;
+          }
+          openHelpOverlay(kind);
+        });
+      }
 
       on("#mi-help-licenses", function () {
         openHelpOverlay("licenses");
@@ -113419,6 +114785,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             // Load text opacity
             var currentOpacity = bubble.textA != null ? bubble.textA : 100;
             opacityInput.value = currentOpacity;
+            $("#textEditorOpacityRange").value = currentOpacity;
             opacityWarning.hidden = true;
             opacityWarning.setAttribute("aria-hidden", "true");
 
@@ -113633,8 +115000,59 @@ window.SoapyPanels = window.SoapyPanels || {};
         bindStyleButton(styleButtons.strike);
         overlay.addEventListener("keydown", handleDialogKeydown);
 
-        textEditorController = { close: closeEditor };
+        textEditorController = { close: closeEditor, save: saveAndClose };
       })();
+
+      var projectRecovery = null;
+      var projectRecoveryUI = null;
+      var projectRecoveryReady = Promise.resolve();
+      if (IS_ELECTRON_RUNTIME && window.electronApi && window.electronApi.recoveryStart) {
+        projectRecovery = window.SoapyPanels.project.recovery.createRecovery({
+          api: window.electronApi, lifecycle: projectLifecycle, snapshots: projectSnapshots,
+          isBusy: function () { return !!(continuousPages && continuousPages.navigating()) || !!historyRestoreTask || !!(pageStore && pageStore.isBusy()) || !!state.drag || state.activePointer != null || !!(projectRecoveryUI && projectRecoveryUI.isLocked()); },
+          status: function (key) { if (projectRecoveryUI) projectRecoveryUI.status(key); }
+        });
+        projectLifecycle.setRecovery(projectRecovery);
+        projectRecoveryUI = window.SoapyPanels.project.recoveryUI.createRecoveryUI({
+          api: window.electronApi, lifecycle: projectLifecycle, recovery: projectRecovery,
+          tr: tr, document: document, editor: appEl,
+          confirmRecover: function () { return confirmDiscardUnsavedChanges("open"); },
+          restore: function (data) {
+            projectValidation.validateProjectData(data);
+            return new Promise(function (resolve, reject) {
+              try { restoreProject(data, true, { onComplete: resolve, onError: reject }); }
+              catch (error) { reject(error); }
+            });
+          }
+        });
+        projectRecoveryReady = projectRecoveryUI.start(ensureStartupLanguageReady());
+        var recoveryObserver = setInterval(function () {
+          if (!(pageStore && pageStore.isBusy()) && !projectRecoveryUI.isLocked() && !state.drag && state.activePointer == null) projectLifecycle.observe();
+        }, 1000);
+        window.addEventListener("pagehide", function () { clearInterval(recoveryObserver); }, { once: true });
+        window.electronApi.onProjectCloseRequested(function () { void finishProjectClose(true); });
+        window.SoapyPanels.debug = window.SoapyPanels.debug || {};
+        window.SoapyPanels.debug.recovery = {
+          ready: function () { return projectRecoveryReady; },
+          flush: function () { projectLifecycle.observe(); return projectRecovery.flush(); },
+          state: function () { return projectRecovery.state(); }
+        };
+      }
+
+      arrowCurveEditor = window.SoapyPanels.ui.arrowCurvature.createEditor({
+        tr: tr,
+        selected: getSelected,
+        contains: function (bubble) { return state.bubbles.indexOf(bubble) !== -1; },
+        canvas: canvas,
+        viewport: scroller,
+        canvasSize: function () { return { w: state.bg.w, h: state.bg.h }; },
+        toLocal: worldPointToLocal,
+        toWorld: localPointToWorld,
+        beginEdit: function () { setTextEditing(false); state.editTailCurvature = false; },
+        preview: function (bubble) { markBubbleDirty(bubble); invalidateBubbleRenderCaches(); draw({ force: true }); },
+        commit: commitHistory,
+      });
+      arrowCurveEditor.refresh();
 
       getStartupState()
         .then(function () {

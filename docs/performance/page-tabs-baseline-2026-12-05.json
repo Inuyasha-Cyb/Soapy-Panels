@@ -1,0 +1,653 @@
+{
+  "cpu": "AMD Ryzen 5 2600 Six-Core Processor",
+  "memoryGiB": 15.559822082519531,
+  "platform": "linux",
+  "root": "/home/inuyasha/Documents/Soapy Panels/Soapy-Panels-public/out/page-tabs-baseline",
+  "cases": [
+    {
+      "count": 1,
+      "animated": false,
+      "run": 0,
+      "pageErrors": [],
+      "display": {
+        "width": 1440,
+        "height": 1000,
+        "dpr": 1
+      },
+      "restoreMs": 311,
+      "typingMs": {
+        "n": 90,
+        "median": 16.699999999953434,
+        "p95": 17.5,
+        "max": 69.30000000004657
+      },
+      "dragRoundTripMs": {
+        "n": 45,
+        "median": 33,
+        "p95": 34,
+        "max": 67
+      },
+      "panRoundTripMs": {
+        "n": 30,
+        "median": 50,
+        "p95": 89,
+        "max": 100
+      },
+      "zoomMs": {
+        "n": 30,
+        "median": 16.699999999953434,
+        "p95": 18.5,
+        "max": 27.800000000046566
+      },
+      "idleCpuPercent": 9.940357852882668,
+      "processes": [
+        {
+          "type": "Browser",
+          "memory": {
+            "workingSetSize": 232428,
+            "peakWorkingSetSize": 253032
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 2.3,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 234
+          }
+        },
+        {
+          "type": "GPU",
+          "memory": {
+            "workingSetSize": 302656,
+            "peakWorkingSetSize": 318292
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 5.35,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Utility",
+          "memory": {
+            "workingSetSize": 72652,
+            "peakWorkingSetSize": 72652
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 0.04,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Tab",
+          "memory": {
+            "workingSetSize": 440792,
+            "peakWorkingSetSize": 467624
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 5.95,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        }
+      ],
+      "saveMs": 150,
+      "fileBytes": 193499,
+      "openMs": 378,
+      "recoveryMs": 142,
+      "recoveryStatus": "Recovery copy updated",
+      "typingDuringRecoveryMs": {
+        "n": 90,
+        "median": 16.699999999953434,
+        "p95": 25.70000000006985,
+        "max": 37.40000000002328
+      },
+      "processExit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    {
+      "count": 1,
+      "animated": true,
+      "run": 0,
+      "pageErrors": [],
+      "display": {
+        "width": 1440,
+        "height": 1000,
+        "dpr": 1
+      },
+      "restoreMs": 614,
+      "typingMs": {
+        "n": 90,
+        "median": 16.5,
+        "p95": 44.300000000046566,
+        "max": 63.800000000046566
+      },
+      "dragRoundTripMs": {
+        "n": 45,
+        "median": 59,
+        "p95": 83,
+        "max": 115
+      },
+      "panRoundTripMs": {
+        "n": 30,
+        "median": 79,
+        "p95": 116,
+        "max": 117
+      },
+      "zoomMs": {
+        "n": 30,
+        "median": 16.400000000023283,
+        "p95": 64.5,
+        "max": 65.5
+      },
+      "idleCpuPercent": 86.5671641791045,
+      "processes": [
+        {
+          "type": "Browser",
+          "memory": {
+            "workingSetSize": 232840,
+            "peakWorkingSetSize": 235716
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 2.59,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 221
+          }
+        },
+        {
+          "type": "GPU",
+          "memory": {
+            "workingSetSize": 323020,
+            "peakWorkingSetSize": 323460
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 6.24,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Utility",
+          "memory": {
+            "workingSetSize": 72780,
+            "peakWorkingSetSize": 72780
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 0.04,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Tab",
+          "memory": {
+            "workingSetSize": 475444,
+            "peakWorkingSetSize": 487012
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 11.4,
+            "percentCPUUsage": 19.236688211757464,
+            "idleWakeupsPerSecond": 0
+          }
+        }
+      ],
+      "saveMs": 95,
+      "fileBytes": 218586,
+      "openMs": 421,
+      "recoveryMs": 122,
+      "recoveryStatus": "Recovery copy updated",
+      "typingDuringRecoveryMs": {
+        "n": 90,
+        "median": 16.900000000023283,
+        "p95": 47.79999999993015,
+        "max": 51.20000000006985
+      },
+      "processExit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    {
+      "count": 1,
+      "animated": false,
+      "run": 1,
+      "pageErrors": [],
+      "display": {
+        "width": 1440,
+        "height": 1000,
+        "dpr": 1
+      },
+      "restoreMs": 324,
+      "typingMs": {
+        "n": 90,
+        "median": 16.599999999976717,
+        "p95": 17.900000000023283,
+        "max": 71.09999999997672
+      },
+      "dragRoundTripMs": {
+        "n": 45,
+        "median": 33,
+        "p95": 34,
+        "max": 67
+      },
+      "panRoundTripMs": {
+        "n": 30,
+        "median": 50,
+        "p95": 84,
+        "max": 87
+      },
+      "zoomMs": {
+        "n": 30,
+        "median": 16.599999999976717,
+        "p95": 16.900000000023283,
+        "max": 17
+      },
+      "idleCpuPercent": 10.956175298804812,
+      "processes": [
+        {
+          "type": "Browser",
+          "memory": {
+            "workingSetSize": 231636,
+            "peakWorkingSetSize": 235816
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 2.21,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 248
+          }
+        },
+        {
+          "type": "GPU",
+          "memory": {
+            "workingSetSize": 302768,
+            "peakWorkingSetSize": 315020
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 5.43,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Utility",
+          "memory": {
+            "workingSetSize": 72860,
+            "peakWorkingSetSize": 72860
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 0.04,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Tab",
+          "memory": {
+            "workingSetSize": 439836,
+            "peakWorkingSetSize": 464316
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 5.88,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        }
+      ],
+      "saveMs": 90,
+      "fileBytes": 193499,
+      "openMs": 314,
+      "recoveryMs": 85,
+      "recoveryStatus": "Recovery copy updated",
+      "typingDuringRecoveryMs": {
+        "n": 90,
+        "median": 16.699999999953434,
+        "p95": 20.199999999953434,
+        "max": 38.5
+      },
+      "processExit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    {
+      "count": 1,
+      "animated": true,
+      "run": 1,
+      "pageErrors": [],
+      "display": {
+        "width": 1440,
+        "height": 1000,
+        "dpr": 1
+      },
+      "restoreMs": 531,
+      "typingMs": {
+        "n": 90,
+        "median": 16.400000000023283,
+        "p95": 47.09999999997672,
+        "max": 50.40000000002328
+      },
+      "dragRoundTripMs": {
+        "n": 45,
+        "median": 56,
+        "p95": 83,
+        "max": 125
+      },
+      "panRoundTripMs": {
+        "n": 30,
+        "median": 83,
+        "p95": 116,
+        "max": 118
+      },
+      "zoomMs": {
+        "n": 30,
+        "median": 16.5,
+        "p95": 50.800000000046566,
+        "max": 81.5
+      },
+      "idleCpuPercent": 84.66135458167324,
+      "processes": [
+        {
+          "type": "Browser",
+          "memory": {
+            "workingSetSize": 235816,
+            "peakWorkingSetSize": 235816
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 2.75,
+            "percentCPUUsage": 20.485086856768273,
+            "idleWakeupsPerSecond": 495
+          }
+        },
+        {
+          "type": "GPU",
+          "memory": {
+            "workingSetSize": 328476,
+            "peakWorkingSetSize": 328560
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 6.55,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Utility",
+          "memory": {
+            "workingSetSize": 72344,
+            "peakWorkingSetSize": 72344
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 0.04,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Tab",
+          "memory": {
+            "workingSetSize": 493424,
+            "peakWorkingSetSize": 501848
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 11.09,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        }
+      ],
+      "saveMs": 84,
+      "fileBytes": 218586,
+      "openMs": 417,
+      "recoveryMs": 136,
+      "recoveryStatus": "Recovery copy updated",
+      "typingDuringRecoveryMs": {
+        "n": 90,
+        "median": 16.5,
+        "p95": 45.699999999953434,
+        "max": 49.40000000002328
+      },
+      "processExit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    {
+      "count": 1,
+      "animated": false,
+      "run": 2,
+      "pageErrors": [],
+      "display": {
+        "width": 1440,
+        "height": 1000,
+        "dpr": 1
+      },
+      "restoreMs": 304,
+      "typingMs": {
+        "n": 90,
+        "median": 16.699999999953434,
+        "p95": 17.599999999976717,
+        "max": 72.59999999997672
+      },
+      "dragRoundTripMs": {
+        "n": 45,
+        "median": 33,
+        "p95": 34,
+        "max": 68
+      },
+      "panRoundTripMs": {
+        "n": 30,
+        "median": 50,
+        "p95": 83,
+        "max": 89
+      },
+      "zoomMs": {
+        "n": 30,
+        "median": 16.699999999953434,
+        "p95": 16.800000000046566,
+        "max": 16.800000000046566
+      },
+      "idleCpuPercent": 24.8756218905474,
+      "processes": [
+        {
+          "type": "Browser",
+          "memory": {
+            "workingSetSize": 231220,
+            "peakWorkingSetSize": 234648
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 2.18,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 251
+          }
+        },
+        {
+          "type": "GPU",
+          "memory": {
+            "workingSetSize": 303592,
+            "peakWorkingSetSize": 318852
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 5.15,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Utility",
+          "memory": {
+            "workingSetSize": 72252,
+            "peakWorkingSetSize": 72252
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 0.03,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Tab",
+          "memory": {
+            "workingSetSize": 444352,
+            "peakWorkingSetSize": 467812
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 5.73,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        }
+      ],
+      "saveMs": 89,
+      "fileBytes": 193479,
+      "openMs": 324,
+      "recoveryMs": 85,
+      "recoveryStatus": "Recovery copy updated",
+      "typingDuringRecoveryMs": {
+        "n": 90,
+        "median": 16.699999999953434,
+        "p95": 17.29999999993015,
+        "max": 70.19999999995343
+      },
+      "processExit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    {
+      "count": 1,
+      "animated": true,
+      "run": 2,
+      "pageErrors": [],
+      "display": {
+        "width": 1440,
+        "height": 1000,
+        "dpr": 1
+      },
+      "restoreMs": 537,
+      "typingMs": {
+        "n": 90,
+        "median": 16.699999999953434,
+        "p95": 44.59999999997672,
+        "max": 47.59999999997672
+      },
+      "dragRoundTripMs": {
+        "n": 45,
+        "median": 62,
+        "p95": 83,
+        "max": 86
+      },
+      "panRoundTripMs": {
+        "n": 30,
+        "median": 69,
+        "p95": 99,
+        "max": 143
+      },
+      "zoomMs": {
+        "n": 30,
+        "median": 16.599999999976717,
+        "p95": 48.79999999993015,
+        "max": 75.40000000002328
+      },
+      "idleCpuPercent": 92.62948207171307,
+      "processes": [
+        {
+          "type": "Browser",
+          "memory": {
+            "workingSetSize": 236592,
+            "peakWorkingSetSize": 236592
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 2.65,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 260
+          }
+        },
+        {
+          "type": "GPU",
+          "memory": {
+            "workingSetSize": 327484,
+            "peakWorkingSetSize": 327484
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 6.42,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Utility",
+          "memory": {
+            "workingSetSize": 73324,
+            "peakWorkingSetSize": 73324
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 0.03,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        },
+        {
+          "type": "Tab",
+          "memory": {
+            "workingSetSize": 494876,
+            "peakWorkingSetSize": 502948
+          },
+          "cpu": {
+            "cumulativeCPUUsage": 11,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          }
+        }
+      ],
+      "saveMs": 88,
+      "fileBytes": 218566,
+      "openMs": 423,
+      "recoveryMs": 157,
+      "recoveryStatus": "Recovery copy updated",
+      "typingDuringRecoveryMs": {
+        "n": 90,
+        "median": 16.5,
+        "p95": 44.59999999997672,
+        "max": 45.90000000002328
+      },
+      "processExit": {
+        "code": 0,
+        "signal": null
+      }
+    }
+  ],
+  "runtime": {
+    "node": "24.22.1",
+    "acorn": "8.18.0",
+    "ada": "4.0.0",
+    "amaro": "1.1.11",
+    "ares": "1.34.9",
+    "brotli": "1.2.0",
+    "cldr": "48.0",
+    "icu": "78.2",
+    "llhttp": "9.4.3",
+    "merve": "1.2.2",
+    "modules": "148",
+    "napi": "10",
+    "nbytes": "0.1.4",
+    "ncrypto": "0.0.1",
+    "nghttp2": "1.70.0",
+    "nghttp3": "",
+    "ngtcp2": "",
+    "openssl": "0.0.0",
+    "simdjson": "4.6.11",
+    "simdutf": "7.7.0",
+    "sqlite": "3.53.4",
+    "tz": "2026e",
+    "undici": "7.30.1",
+    "unicode": "17.0",
+    "uv": "1.52.1",
+    "uvwasi": "0.0.23",
+    "v8": "15.0.245.31-electron.0",
+    "zlib": "1.3.2.1-motley",
+    "zstd": "1.6.0",
+    "electron": "43.8.4",
+    "chrome": "150.0.7871.250"
+  }
+}

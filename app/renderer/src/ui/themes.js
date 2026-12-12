@@ -10,6 +10,7 @@
   root.SoapyPanels.ui = root.SoapyPanels.ui || {};
   root.SoapyPanels.ui.themes = api;
 })(typeof self !== "undefined" ? self : this, function () {
+  const DEFAULT_THEME_ID = "graphite";
   const THEMES = [
     {
       id: "light",
@@ -39,7 +40,7 @@
       id: "graphite",
       labelKey: "themes.graphite",
       mode: "dark",
-      plusOnly: true,
+      plusOnly: false,
       className: "theme-graphite",
       preview: ["#171717", "#262626", "#737373", "#f2f2f2"],
     },
@@ -101,7 +102,7 @@
   }
 
   function getThemeClassNames(themeId) {
-    const theme = getTheme(themeId) || THEME_BY_ID.light;
+    const theme = getTheme(themeId) || THEME_BY_ID[DEFAULT_THEME_ID];
     const classNames = [];
     if (theme.mode === "dark") classNames.push("theme-dark");
     if (classNames.indexOf(theme.className) === -1) classNames.push(theme.className);
@@ -111,11 +112,11 @@
   function resolveThemePreference(options) {
     const source = options && typeof options === "object" ? options : {};
     const systemTheme = source.systemTheme === "dark" ? "dark" : "light";
-    const desiredTheme = normalizeThemeId(source.desiredTheme, systemTheme) || systemTheme;
+    const desiredTheme = normalizeThemeId(source.desiredTheme, systemTheme) || DEFAULT_THEME_ID;
     let freeFallback = normalizeThemeId(source.freeFallback, systemTheme);
 
     if (!freeFallback || !canUseTheme(freeFallback, false)) {
-      freeFallback = canUseTheme(desiredTheme, false) ? desiredTheme : systemTheme;
+      freeFallback = canUseTheme(desiredTheme, false) ? desiredTheme : DEFAULT_THEME_ID;
     }
 
     return {
@@ -128,6 +129,7 @@
   }
 
   return {
+    DEFAULT_THEME_ID: DEFAULT_THEME_ID,
     THEMES: THEMES,
     getThemes: getThemes,
     getTheme: getTheme,
