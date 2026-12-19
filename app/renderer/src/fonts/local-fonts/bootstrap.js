@@ -402,27 +402,34 @@
     return fontCoverageLoadPromise;
   }
 
+  function refreshOpenFontPicker(select) {
+    updateFontPickerToggle(select);
+    const elements = getFontPickerElements();
+    if (!elements || !elements.panel || elements.panel.hidden) return;
+    const panel = elements.panel;
+    const search = panel.querySelector('.font-picker-search input[type="text"]');
+    const wasSearching = search && document.activeElement === search;
+    const selection = wasSearching
+      ? [search.selectionStart, search.selectionEnd, search.selectionDirection]
+      : null;
+    buildFontPicker(select, {
+      keepOpen: true,
+      skipClose: true,
+      focusSearch: false,
+      preserveScroll: true,
+    });
+    if (wasSearching) {
+      const replacement = panel.querySelector('.font-picker-search input[type="text"]');
+      if (replacement) {
+        replacement.focus({ preventScroll: true });
+        replacement.setSelectionRange(selection[0], selection[1], selection[2]);
+      }
+    }
+  }
+
   function refreshFontPickerAfterCoverage(select) {
     ensureFontCoverageLoaded().then(function () {
-      updateFontPickerToggle(select);
-      const elements = getFontPickerElements();
-      if (!elements || !elements.panel || elements.panel.hidden) return;
-      const search = currentPanel.querySelector('.font-picker-search input[type="text"]');
-      const wasSearching = search && document.activeElement === search;
-      const selection = wasSearching ? [search.selectionStart, search.selectionEnd] : null;
-      buildFontPicker(select, {
-        keepOpen: true,
-        skipClose: true,
-        focusSearch: wasSearching,
-        preserveScroll: true,
-      });
-      if (wasSearching) {
-        const replacement = currentPanel.querySelector('.font-picker-search input[type="text"]');
-        if (replacement) {
-          replacement.focus({ preventScroll: true });
-          replacement.setSelectionRange(selection[0], selection[1]);
-        }
-      }
+      refreshOpenFontPicker(select);
     });
   }
 
@@ -1070,8 +1077,10 @@
         renderedEnd: -1,
       };
       panel.onscroll = requestFontPickerVirtualRender;
-      if (opts && opts.preserveScroll) panel.scrollTop = previousScrollTop;
-      else panel.scrollTop = 0;
+      renderFontPickerVirtualRows();
+      // The virtual rows create the scrollable height. Restoring before they
+      // exist clamps the saved position to zero.
+      panel.scrollTop = opts && opts.preserveScroll ? previousScrollTop : 0;
       renderFontPickerVirtualRows();
     }
 
@@ -1109,14 +1118,11 @@
         requestFontPickerVirtualRender();
       }
       if (!opts || opts.focusSearch !== false) {
-        setTimeout(function () {
-          const inputEl = panel.querySelector('.font-picker-search input');
-          if (inputEl) {
-            inputEl.focus({ preventScroll: true });
-            const len = inputEl.value.length;
-            inputEl.setSelectionRange(len, len);
-          }
-        }, 0);
+        if (searchInput.isConnected && !panel.hidden) {
+          searchInput.focus({ preventScroll: true });
+          const len = searchInput.value.length;
+          searchInput.setSelectionRange(len, len);
+        }
       }
     } else if (wasOpen && !skipClose) {
       closeFontPicker(container);
@@ -1142,17 +1148,7 @@
       }
       fontPickerContextId = nextContextId;
     }
-    updateFontPickerToggle(targetSelect);
-    const elements = getFontPickerElements();
-    const panel = elements && elements.panel;
-    if (panel && !panel.hidden) {
-      buildFontPicker(targetSelect, {
-        keepOpen: true,
-        skipClose: true,
-        focusSearch: false,
-        preserveScroll: true,
-      });
-    }
+    refreshOpenFontPicker(targetSelect);
   }
 
   function canonicalizeFontValue(fontValue, baseFamily) {
@@ -1310,25 +1306,7 @@
     }
 
     window.addEventListener('soapy:locale-change', function () {
-      updateFontPickerToggle(select);
-      const currentPanel = container.querySelector('.font-picker-panel');
-      if (!currentPanel || currentPanel.hidden) return;
-      const search = currentPanel.querySelector('.font-picker-search input[type="text"]');
-      const wasSearching = search && document.activeElement === search;
-      const selection = wasSearching ? [search.selectionStart, search.selectionEnd] : null;
-      buildFontPicker(select, {
-        keepOpen: true,
-        skipClose: true,
-        focusSearch: wasSearching,
-        preserveScroll: true,
-      });
-      if (wasSearching) {
-        const replacement = currentPanel.querySelector('.font-picker-search input[type="text"]');
-        if (replacement) {
-          replacement.focus({ preventScroll: true });
-          replacement.setSelectionRange(selection[0], selection[1]);
-        }
-      }
+      refreshOpenFontPicker(select);
     });
   }
 

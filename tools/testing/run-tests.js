@@ -15,6 +15,7 @@ const suiteDefinitions = {
   unit: { directory: "test/unit", concurrency: null },
   integration: { directory: "test/integration", concurrency: null },
   e2e: { directory: "test/e2e", concurrency: 1 },
+  "e2e-extended": { directory: "test/e2e/extended", concurrency: 1 },
 };
 const reviewReporterPath = pathToFileURL(
   path.join(__dirname, "review-reporter.js"),
@@ -144,7 +145,7 @@ async function main() {
   const suites = suitesFor(selection);
   if (!suites) {
     console.error(`Unknown test suite: ${selection}`);
-    console.error("Expected one of: all, unit, integration, e2e");
+    console.error("Expected one of: all, unit, integration, e2e, e2e-extended");
     process.exitCode = 2;
     return;
   }

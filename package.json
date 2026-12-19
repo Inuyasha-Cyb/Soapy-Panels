@@ -48,6 +48,7 @@
     "test:unit": "node tools/testing/run-tests.js unit",
     "test:integration": "node tools/testing/run-tests.js integration",
     "test:e2e": "node tools/testing/run-tests.js e2e",
+    "test:e2e:extended": "node tools/testing/run-tests.js e2e-extended",
     "test:stop": "node tools/testing/stop-tests.js",
     "test:review": "node tools/testing/review-tests.js",
     "test:debug": "node tools/testing/debug-test.js",

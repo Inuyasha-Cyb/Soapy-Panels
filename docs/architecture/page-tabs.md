@@ -75,8 +75,14 @@ announcements follow the selected locale; theme colors use the existing surface 
 `history/stack.js` accepts an optional shared budget. Up to 200 undo/redo transitions
 are retained across all pages; the oldest eligible history is evicted without removing
 a page's current state. Page management actions are not artwork undo commands. Saved
-styles remain project-wide and are not rolled back by page undo. Histories are session
-state and are not saved or recovered.
+styles remain project-wide. Saving, importing or deleting a style records a
+`styleChange` transition on the active page's history, independently of artwork
+snapshots. Undo/Redo applies only that entry's before/after values and position;
+ordinary artwork undo and page switches never replace the shared library. Changes
+on other pages survive, and a conflicting newer entry is left intact. Style-only
+transitions count toward the shared history budget. Library storage and controls
+are updated on successful restoration; failed restores roll back without advancing
+history. Histories are session state and are not saved or recovered.
 
 Artwork history uses `history.prepare(command)` to select a snapshot without moving
 the history position. Its transaction exposes `snapshot`, `isCurrent()`, `commit()`

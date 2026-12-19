@@ -80,9 +80,9 @@ const historyStackHelpers = (() => {
 
     function pushSnapshot(snapshot, options = {}) {
       if (!isSnapshot(snapshot)) return false;
-      if (past.length && past[past.length - 1] === snapshot) return false;
+      if (past.length && past[past.length - 1].snapshot === snapshot && !options.styleChange) return false;
       revision++;
-      past.push(snapshot);
+      past.push({ snapshot, styleChange: options.styleChange ? JSON.parse(JSON.stringify(options.styleChange)) : null });
       ages.push(ticket());
       trimPast();
       if (options.clearFuture !== false) future = [];
@@ -90,9 +90,9 @@ const historyStackHelpers = (() => {
       return true;
     }
 
-    function commit(snapshotOrFactory) {
+    function commit(snapshotOrFactory, options = {}) {
       clearPendingSnapshot();
-      return pushSnapshot(resolveSnapshot(snapshotOrFactory));
+      return pushSnapshot(resolveSnapshot(snapshotOrFactory), options);
     }
 
     function schedule(snapshotFactory, delay = 300) {
@@ -128,7 +128,7 @@ const historyStackHelpers = (() => {
       future = [];
       const snapshot = resolveSnapshot(snapshotOrFactory);
       if (isSnapshot(snapshot)) {
-        past.push(snapshot);
+        past.push({ snapshot, styleChange: null });
         ages.push(ticket());
       }
     }
@@ -139,35 +139,37 @@ const historyStackHelpers = (() => {
       revision++;
       future.push(past.pop());
       ages.pop();
-      return past[past.length - 1] || null;
+      return past[past.length - 1].snapshot;
     }
 
     function redo() {
       cancelPending();
       if (!future.length) return null;
       revision++;
-      const snapshot = future.pop();
-      if (!past.length || past[past.length - 1] !== snapshot) {
-        past.push(snapshot);
-        ages.push(ticket());
-        trimPast();
-        enforceBudget();
-      }
-      return snapshot;
+      const entry = future.pop();
+      past.push(entry);
+      ages.push(ticket());
+      trimPast();
+      enforceBudget();
+      return entry.snapshot;
     }
 
     // Prepare asynchronous restoration without advancing history on load failure.
     function prepare(command) {
       if (command !== 'undo' && command !== 'redo') return null;
       flushPending();
-      const snapshot = command === 'undo'
+      const entry = command === 'undo'
         ? past.length > 1 ? past[past.length - 2] : null
         : future[future.length - 1];
-      if (!snapshot) return null;
+      if (!entry) return null;
+      const snapshot = entry.snapshot;
+      const change = command === 'undo' ? past[past.length - 1].styleChange : entry.styleChange;
       const expectedRevision = revision;
       let finished = false;
       return {
         snapshot,
+        command,
+        styleChange: change ? JSON.parse(JSON.stringify(change)) : null,
         isCurrent: () => !finished && revision === expectedRevision,
         commit() {
           if (finished || revision !== expectedRevision) return false;
@@ -180,8 +182,8 @@ const historyStackHelpers = (() => {
 
     function getState() {
       return {
-        past: past.slice(),
-        future: future.slice(),
+        past: past.map((entry) => entry.snapshot),
+        future: future.map((entry) => entry.snapshot),
         pending: hasPending(),
       };
     }

@@ -176,130 +176,52 @@
     );
   }
 
-  function getFirstGrapheme(text) {
-    var glyphs = getGraphemeSegments(text);
-    return glyphs.length ? glyphs[0] : '';
-  }
-
-  function getLastGrapheme(text) {
-    var glyphs = getGraphemeSegments(text);
-    return glyphs.length ? glyphs[glyphs.length - 1] : '';
-  }
-
-  function removeFirstGrapheme(text) {
-    var glyph = getFirstGrapheme(text);
-    return glyph ? text.slice(glyph.length) : text;
-  }
-
-  function removeLastGrapheme(text) {
-    var glyph = getLastGrapheme(text);
-    return glyph ? text.slice(0, text.length - glyph.length) : text;
-  }
-
-  function rebalanceWrappedLineOverflow(
-    lines,
-    startIndex,
-    getLineLimit,
-    c,
-    letterSpacing,
-  ) {
-    if (!lines || !lines.length) return;
-
-    for (var i = Math.max(0, startIndex || 0); i < lines.length; i++) {
-      while (
-        lines[i] &&
-        measureTextWidthWithSpacing(c, lines[i], letterSpacing) >
-          getLineLimit(i)
-      ) {
-        var glyphs = getGraphemeSegments(lines[i]);
-        if (glyphs.length <= 1) break;
-
-        var moved = glyphs[glyphs.length - 1];
-        lines[i] = glyphs.slice(0, glyphs.length - 1).join('');
-
-        if (lines[i + 1] == null) lines[i + 1] = '';
-        lines[i + 1] = moved + lines[i + 1];
-      }
-    }
-  }
-
-  function applyEastAsianLineBreakRules(
+  function wrapEastAsianParagraph(
     paragraph,
-    paragraphLines,
     c,
     maxFirstLine,
     maxW,
     letterSpacing,
   ) {
-    if (
-      !shouldApplyEastAsianLineBreakRules(paragraph) ||
-      !paragraphLines ||
-      paragraphLines.length <= 1
-    ) {
-      return paragraphLines;
-    }
+    var glyphs = getGraphemeSegments(paragraph);
+    var lines = [];
+    var current = '';
+    var currentWidth = 0;
+    var group = '';
+    var groupWidth = 0;
 
-    function getLineLimit(index) {
-      return index === 0 ? maxFirstLine : maxW;
-    }
+    for (var i = 0; i < glyphs.length; i++) {
+      if (group) groupWidth += letterSpacing;
+      group += glyphs[i];
+      groupWidth += measureTextWidthWithSpacing(c, glyphs[i], letterSpacing);
 
-    rebalanceWrappedLineOverflow(
-      paragraphLines,
-      0,
-      getLineLimit,
-      c,
-      letterSpacing,
-    );
-
-    for (var i = 0; i < paragraphLines.length - 1; i++) {
-      while (paragraphLines[i]) {
-        var trailingGlyph = getLastGrapheme(paragraphLines[i]);
-        if (!isKinsokuLineEndProhibited(trailingGlyph)) break;
-
-        var glyphCount = getGraphemeSegments(paragraphLines[i]).length;
-        if (glyphCount <= 1) break;
-
-        paragraphLines[i] = removeLastGrapheme(paragraphLines[i]);
-        paragraphLines[i + 1] = trailingGlyph + (paragraphLines[i + 1] || '');
-
-        rebalanceWrappedLineOverflow(
-          paragraphLines,
-          i + 1,
-          getLineLimit,
-          c,
-          letterSpacing,
-        );
+      // Only end a group at a legal line boundary. Paragraph ends are explicit
+      // boundaries, even when the source contains unmatched punctuation.
+      if (
+        i + 1 < glyphs.length &&
+        (isKinsokuLineEndProhibited(glyphs[i]) ||
+          isKinsokuLineStartProhibited(glyphs[i + 1]))
+      ) {
+        continue;
       }
-    }
 
-    for (var li = 1; li < paragraphLines.length; li++) {
-      while (paragraphLines[li]) {
-        var leadingGlyph = getFirstGrapheme(paragraphLines[li]);
-        if (!isKinsokuLineStartProhibited(leadingGlyph)) break;
-
-        var prev = paragraphLines[li - 1] || '';
-        var merged = prev + leadingGlyph;
-        if (
-          measureTextWidthWithSpacing(c, merged, letterSpacing) >
-          getLineLimit(li - 1)
-        ) {
-          break;
-        }
-
-        paragraphLines[li - 1] = merged;
-        paragraphLines[li] = removeFirstGrapheme(paragraphLines[li]);
-
-        if (!paragraphLines[li]) {
-          paragraphLines.splice(li, 1);
-          li -= 1;
-          break;
-        }
+      var limit = lines.length === 0 ? maxFirstLine : maxW;
+      var combinedWidth =
+        currentWidth + (current ? letterSpacing : 0) + groupWidth;
+      if (current && combinedWidth > limit) {
+        lines.push(current);
+        current = '';
+        currentWidth = 0;
       }
+      // An indivisible group may exceed the limit; never split its punctuation
+      // or graphemes, and never emit an empty line to try to make it fit.
+      currentWidth += (current ? letterSpacing : 0) + groupWidth;
+      current += group;
+      group = '';
+      groupWidth = 0;
     }
-
-    return paragraphLines.filter(function (line) {
-      return line != null && line.length > 0;
-    });
+    if (current) lines.push(current);
+    return lines;
   }
 
   function getWrapUnits(paragraph) {
@@ -363,6 +285,20 @@
         return;
       }
 
+      if (shouldApplyEastAsianLineBreakRules(paragraph)) {
+        var eastAsianLines = wrapEastAsianParagraph(
+          paragraph,
+          c,
+          maxFirstLine,
+          maxW,
+          spacingKey,
+        );
+        for (var ei = 0; ei < eastAsianLines.length; ei++) {
+          lines.push(eastAsianLines[ei]);
+        }
+        return;
+      }
+
       var paragraphLines = [];
 
       var wrapUnits = getWrapUnits(paragraph);
@@ -391,14 +327,6 @@
         }
 
         if (current) paragraphLines.push(current);
-        paragraphLines = applyEastAsianLineBreakRules(
-          paragraph,
-          paragraphLines,
-          c,
-          maxFirstLine,
-          maxW,
-          letterSpacing,
-        );
         for (var pli = 0; pli < paragraphLines.length; pli++) {
           lines.push(paragraphLines[pli]);
         }
@@ -427,14 +355,6 @@
       }
 
       if (cur) paragraphLines.push(cur);
-      paragraphLines = applyEastAsianLineBreakRules(
-        paragraph,
-        paragraphLines,
-        c,
-        maxFirstLine,
-        maxW,
-        letterSpacing,
-      );
       for (var wi = 0; wi < paragraphLines.length; wi++) {
         lines.push(paragraphLines[wi]);
       }

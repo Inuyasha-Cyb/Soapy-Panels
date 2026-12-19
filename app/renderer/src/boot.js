@@ -9862,10 +9862,13 @@ window.SoapyPanels = window.SoapyPanels || {};
         var bubble = parsed.bubble;
         var name = ensureUniqueSavedStyleName(parsed.name, bubble);
         var entry = createSavedStyleEntry(name, bubble);
+        historyStack.flushPending();
+        var styleChange = { id: entry.id, before: null, after: entry,
+          beforeIndex: null, afterIndex: state.savedStyles.length };
         state.savedStyles.push(entry);
         persistSavedStylesToStorage(state.savedStyles);
         refreshSavedStyleControls(entry.id);
-        commitHistory();
+        commitHistory({ styleChange: styleChange });
         return true;
       }
 
@@ -46168,7 +46171,7 @@ window.SoapyPanels = window.SoapyPanels || {};
               }
             }
 
-          } else if (!tailOnlyMode) {
+          } else if (renderFill && !tailOnlyMode) {
 
             // Fill bubble with optional opacity
 
@@ -63598,6 +63601,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         var entry = createSavedStyleEntry(name, bubble);
 
+        historyStack.flushPending();
+        var styleChange = { id: entry.id, before: null, after: entry,
+          beforeIndex: null, afterIndex: state.savedStyles.length };
         state.savedStyles.push(entry);
 
         persistSavedStylesToStorage(state.savedStyles);
@@ -63606,7 +63612,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         refreshSavedStyleControls(entry.id);
 
-        commitHistory();
+        commitHistory({ styleChange: styleChange });
 
       }
 
@@ -63627,13 +63633,16 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         if (idx === -1) return;
 
+        historyStack.flushPending();
+        var styleChange = { id: entry.id, before: entry, after: null,
+          beforeIndex: idx, afterIndex: null };
         state.savedStyles.splice(idx, 1);
 
         persistSavedStylesToStorage(state.savedStyles);
 
         refreshSavedStyleControls();
 
-        commitHistory();
+        commitHistory({ styleChange: styleChange });
 
       }
 
@@ -108848,6 +108857,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         var backups = outgoing.map(function (entry) { return { entry: entry, values: Object.assign({}, entry) }; });
         var previousData = {
           bg: Object.assign({}, state.bg, { images: [] }), bubbles: state.bubbles,
+          savedStyles: state.savedStyles,
           selectedId: state.selectedId, selectedBgImageId: state.selectedBgImageId,
         };
         var backMap = Object.assign(Object.create(null), bgDomLayerBackMap);
@@ -108898,6 +108908,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             Object.values(backMap).forEach(function (node) { canvasBackground.appendChild(node); });
             Object.values(frontMap).forEach(function (node) { canvasForeground.appendChild(node); });
             state.bg.images = outgoing;
+            state.savedStyles = previousData.savedStyles;
             restorePage(previousData, false, {
               preparedHistory: true, preserveZoom: true, preserveScroll: true,
               preserveDockerMemory: true, preserveFileHandles: true,
@@ -109015,6 +109026,11 @@ window.SoapyPanels = window.SoapyPanels || {};
                   historyRestore: true, skipDropHintUpdate: true,
                   selectedId: data.selectedId, selectedBgImageId: data.selectedBgImageId,
                 });
+                if (transaction && transaction.styleChange) {
+                  state.savedStyles = window.SoapyPanels.history.styleChanges.applyChange(
+                    state.savedStyles, transaction.styleChange, transaction.command);
+                  refreshSavedStyleControls(transaction.styleChange.id);
+                }
                 assertHistoryRestoreSensitiveState("history commit", expected);
                 draw({ force: true });
                 // Paint resized canvas layers and attach decoded DOM images in the
@@ -109022,6 +109038,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                 if (pendingDrawFrame !== null) cancelAnimationFrame(pendingDrawFrame);
                 flushRenderFrame();
                 if (transaction && !transaction.commit()) throw new Error("History transaction expired");
+                if (transaction && transaction.styleChange) persistSavedStylesToStorage(state.savedStyles);
                 try { visualTransaction.finish(); }
                 catch (cleanupError) { console.error("History resource cleanup failed", cleanupError); }
                 resolve();
@@ -109067,10 +109084,10 @@ window.SoapyPanels = window.SoapyPanels || {};
         return historyRestoreTask;
       }
 
-      function commitHistory() {
+      function commitHistory(options) {
         if (pageStore) pageStore.invalidate();
         if (isSnapshotRestoreRenderActive()) return;
-        if (!activeColorEdit) historyStack.commit(takeHistorySnapshot);
+        if (!activeColorEdit) historyStack.commit(takeHistorySnapshot, options);
         if (projectLifecycle && !(pageStore && pageStore.isBusy())) projectLifecycle.observe();
 
       }

@@ -19,6 +19,10 @@ npm start
 - `npm run dist:linux` builds the x64 AppImage and its SHA-256 checksum without publishing.
 - `npm run check:artifact:linux` verifies the current AppImage and checksum.
 - `npm run smoke:linux -- appimage` tests the packaged AppImage in an isolated profile.
+- `npm run test:e2e:extended` runs the additional connector/shape combination tests.
+
+See [editor test coverage](docs/testing/editor-coverage.md) for bubble duplication,
+saved styles, fonts/text, the extended matrix, and invisible Linux test commands.
 
 For downloads, installation, FUSE troubleshooting, and release validation, see
 [the Soapy Panels for Linux guide](LINUX_APPIMAGE_SMOKE_TEST.md). Developers need Node 22
