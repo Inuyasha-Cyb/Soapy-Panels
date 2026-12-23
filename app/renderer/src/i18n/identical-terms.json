@@ -1,0 +1,644 @@
+{
+  "es": {
+    "gradient.radial": {
+      "value": "Radial",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "gradient.color": {
+      "value": "Color",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.outputSummary": {
+      "value": "{width} × {height} · {fps} FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "footer.color": {
+      "value": "Color",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "footer.zoom": {
+      "value": "Zoom",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "topTools.stickers": {
+      "value": "Stickers",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.color": {
+      "value": "Color",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "docker.variantAuto": {
+      "value": "Auto",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    }
+  },
+  "de": {
+    "arrowCurve.position": {
+      "value": "Position %",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "gradient.linear": {
+      "value": "Linear",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "gradient.radial": {
+      "value": "Radial",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "gradient.position": {
+      "value": "Position (%)",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "alignment.gap": {
+      "value": "{gap} px",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.outputSummary": {
+      "value": "{width} × {height} · {fps} FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "effects.detail": {
+      "value": "Detail",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "bubbleType.polygon": {
+      "value": "Polygon",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "styles.code": {
+      "value": "Code",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.name": {
+      "value": "Name",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "docker.text": {
+      "value": "Text",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "docker.polygon": {
+      "value": "Polygon",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "docker.variantAuto": {
+      "value": "Auto",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "themes.studio": {
+      "value": "Studio",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "themes.sakura": {
+      "value": "Sakura",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "themes.amethyst": {
+      "value": "Amethyst",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "help.version": {
+      "value": "Version:",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "ui.pause": {
+      "value": "Pause",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "dockLayouts.modern": {
+      "value": "Modern",
+      "reason": "Same spelling in this language (shared ordinary term)"
+    }
+  },
+  "fr": {
+    "pages.numbered": {
+      "value": "Page {number}",
+      "reason": "Page has the same spelling in French and English"
+    },
+    "arrowCurve.point": {
+      "value": "Point",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "arrowCurve.position": {
+      "value": "Position %",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "gradient.position": {
+      "value": "Position (%)",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "alignment.gap": {
+      "value": "{gap} px",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.outputSummary": {
+      "value": "{width} × {height} · {fps} FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "effects.transition": {
+      "value": "Transition",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "topTools.styles": {
+      "value": "Styles",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "shape.triangle": {
+      "value": "Triangle",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "styles.style": {
+      "value": "Style",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.style": {
+      "value": "Style",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.distance": {
+      "value": "Distance",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.direction": {
+      "value": "Direction",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.rotation": {
+      "value": "Rotation",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "docker.points": {
+      "value": "Points",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "docker.lobes": {
+      "value": "Lobes",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "dockStyles.compactPro": {
+      "value": "Compact Pro",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "themes.graphite": {
+      "value": "Graphite",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "themes.sakura": {
+      "value": "Sakura",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "ui.logo": {
+      "value": "logo",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "ui.pause": {
+      "value": "Pause",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "ui.image_number": {
+      "value": "Image {number}",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "ui.mediaImage": {
+      "value": "image",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "pages.title": {
+      "value": "Pages",
+      "reason": "Same spelling in French and English"
+    },
+    "pages.page": {
+      "value": "Page",
+      "reason": "Same spelling in French and English"
+    }
+  },
+  "ru": {
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.outputSummary": {
+      "value": "{width} × {height} · {fps} FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    }
+  },
+  "uk": {
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.outputSummary": {
+      "value": "{width} × {height} · {fps} FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    }
+  },
+  "id": {
+    "gradient.radial": {
+      "value": "Radial",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.outputSummary": {
+      "value": "{width} × {height} · {fps} FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "themes.studio": {
+      "value": "Studio",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "themes.sakura": {
+      "value": "Sakura",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "ui.logo": {
+      "value": "logo",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "ui.mediaVideo": {
+      "value": "video",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "dockLayouts.modern": {
+      "value": "Modern",
+      "reason": "Same spelling in this language (shared ordinary term)"
+    }
+  },
+  "ja": {
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    }
+  },
+  "zh-hans": {
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    }
+  },
+  "pt-br": {
+    "gradient.linear": {
+      "value": "Linear",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "gradient.radial": {
+      "value": "Radial",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "language.english": {
+      "value": "English",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "language.spanish": {
+      "value": "Español",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "exportProgress.percent": {
+      "value": "{percent}%",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1080": {
+      "value": "1080p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution1440": {
+      "value": "1440p",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.resolution4k": {
+      "value": "4K",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps30": {
+      "value": "30 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.fps60": {
+      "value": "60 FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "mp4Settings.outputSummary": {
+      "value": "{width} × {height} · {fps} FPS",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "footer.zoom": {
+      "value": "Zoom",
+      "reason": "Same spelling in this language (shared technical or ordinary term)"
+    },
+    "common.x": {
+      "value": "X",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "common.y": {
+      "value": "Y",
+      "reason": "Brand, unit, notation or language autonym"
+    },
+    "themes.sakura": {
+      "value": "Sakura",
+      "reason": "Brand, unit, notation or language autonym"
+    }
+  }
+}

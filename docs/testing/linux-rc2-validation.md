@@ -1,0 +1,54 @@
+# Linux 1.2.1-rc.2 validation
+
+This candidate starts the public Linux-only repository. Windows source and the
+original branches, tags, issues, and releases are preserved separately in the
+private Windows repository. The public repository imports no previous Git history.
+
+## UI corrections
+
+- The Pages sidebar places Add, Animation, and More on one row and Hide on its own
+  row. Narrow layouts show an accessible Add icon. Regression checks cover all ten
+  languages, both presentations, and the minimum and maximum navigator sizes.
+- Font weight and style use each bubble's own family metadata, independently of
+  the current font-picker selection.
+- Image and animation exports await local font registration and loading. Font
+  completion invalidates cached wrapping and rendering measurements. Pixel tests
+  check selection changes, delayed loading, and saving/reopening without relaxing
+  the existing pixel-comparison threshold.
+
+## Offline validation
+
+Source tests run inside a Linux network namespace with only loopback enabled for
+the test harness. Packaged tests additionally check that the Electron sandbox is
+active. The AppImage smoke test exercises startup, imported assets and fonts,
+editing, crash recovery, project save/reopen, and PNG, JPEG, GIF, and MP4 exports.
+Chromium NetLog is checked for external requests.
+
+Donation tests intercept the browser handoff: no donation website is visited by
+the tests. They check trusted user activation, the two fixed provider URLs,
+unchanged artwork, rejected destinations, and browser-launch failures. Help tests
+render the bundled legal PDFs without internet.
+
+Electron request filtering and NetLog cover Chromium networking, not all possible
+native or Node connections. Network-isolated execution establishes that the tested
+workflows have no internet dependency. See [the offline architecture](../architecture/offline.md)
+for the enforcement scope and the optional external-browser donation exception.
+
+## Release gates
+
+The [Linux release workflow](../../.github/workflows/release-linux-appimage.yml)
+runs source checks, unit and integration tests, the complete UI suite, release
+linting, license checks, dependency audits, package inspection, and artifact
+validation. It builds on Ubuntu 22.04, then validates normal AppImage startup and
+extraction fallback on both Ubuntu 22.04 and 24.04. Publishing requires all jobs
+to pass. Existing published release assets are never overwritten by the workflow.
+
+Build-only dependency overrides pin patched `tar` and `plist` versions required
+by the build security gate. The Linux packaging path is tested with these versions;
+this repository does not support building Windows or macOS packages. The runtime
+dependency audit reports no vulnerabilities. The build audit currently retains
+seven moderate findings in transitive build dependencies; its high/critical gate
+passes. Dependency audits describe the registry data at validation time.
+
+A prerelease is a test build, not a claim that every Linux distribution, GPU,
+filesystem, or document has been tested. Back up projects before testing it.

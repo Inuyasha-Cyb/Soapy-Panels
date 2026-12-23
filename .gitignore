@@ -1,0 +1,57 @@
+node_modules/
+dist/
+out/
+output/
+Soapy Panels/logs/
+tmp/
+unpacked-icon-check/
+.vscode/
+build/
+**/bin/
+**/obj/
+*.appx
+*.msix
+*.appxupload
+*.msixupload
+*.appxsym
+preflight-logs/
+unpacked-icon-check/
+publisher-check-logs/
+
+# Local credentials and secrets
+.env
+.env.*
+!.env.example
+.git-credentials
+**/.git-credentials
+credentials/
+**/credentials/
+secrets/
+**/secrets/
+*.secret
+*.secrets
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+docs/debugging/
+docs/decisions/
+docs/runbooks/
+docs/architecture/app-contracts.md
+docs/architecture/ipc-map.md
+docs/architecture/project-file-format.md
+docs/architecture/renderer-module-map.md
+.github/
+!.github/
+!.github/workflows/
+!.github/workflows/*.yml
+AGENTS.md
+app/renderer/AGENTS.md
+
+# Also ignore a local dependency-directory symlink.
+/node_modules
+
+# Generated Python bytecode
+__pycache__/
+*.pyc
