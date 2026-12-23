@@ -17,7 +17,7 @@ unless their files are already available locally. Running the installed editor
 does not. Test builds are published as prereleases at
 [GitHub Releases](https://github.com/Inuyasha-Cyb/Soapy-Panels/releases).
 Back up projects before trying a prerelease. See the
-[rc.2 changes and validation gates](docs/testing/linux-rc2-validation.md).
+[release changes and validation gates](docs/testing/linux-public-validation.md).
 
 ## Getting started
 

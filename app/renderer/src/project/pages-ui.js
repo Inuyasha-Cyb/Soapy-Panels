@@ -518,7 +518,7 @@
     function applyGeometry() {
       const overlay = isSidebar() && wrap.clientWidth < 520;
       bar.dataset.presentation = presentation;
-      bar.classList.toggle('pages-narrow', wrap.clientWidth < 640);
+      bar.classList.toggle('pages-narrow', wrap.clientWidth < 900);
       bar.classList.toggle('pages-overlay', overlay);
       const height = Math.min(
         filmstripHeight,
@@ -570,6 +570,7 @@
       releaseNodes();
       if (show) bar.hidden = false;
       relayout();
+      render();
       return true;
     }
     function setSize(value, persist = true) {

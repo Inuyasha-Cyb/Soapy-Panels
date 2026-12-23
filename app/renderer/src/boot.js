@@ -7546,7 +7546,7 @@ window.SoapyPanels = window.SoapyPanels || {};
             syncVideoEntryState(entry); syncVideoControlValues(entry); return;
           }
 
-          if (video.paused || video.ended) {
+          if (video.paused || video.ended || (runtime && runtime.firstFramePriming && !runtime.userPlaybackRequested)) {
             if (runtime) runtime.userPlaybackRequested = true;
             var playResult = null;
             try {
@@ -112565,8 +112565,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         return languageReadyPromise;
       }
 
-      var APP_VERSION = "1.2.1-rc.2";
-      var APP_RELEASE_DATE = "12/22/2026";
+      var APP_VERSION = "1.2.1-rc.3";
+      var APP_RELEASE_DATE = "12/23/2026";
       var HELP_DOCS = {
         privacy: {
           id: "privacy",
