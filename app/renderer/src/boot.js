@@ -1262,7 +1262,9 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         function handlePlaybackChange() {
           if (continuousMediaVisible === false && !video.paused) {
-            continuousPausedVideos.set(entry, video); video.pause();
+            if (!runtime.firstFramePriming || runtime.userPlaybackRequested)
+              continuousPausedVideos.set(entry, video);
+            video.pause();
           }
           syncVideoEntryState(entry);
           syncVideoControlValues(entry);
@@ -1277,6 +1279,7 @@ window.SoapyPanels = window.SoapyPanels || {};
 
         runtime.cleanup = function () {
           cancelPreviewCallback();
+          if (runtime.cancelFirstFramePrime) runtime.cancelFirstFramePrime();
           try {
             video.removeEventListener("seeking", handleSeeking);
             video.removeEventListener("loadedmetadata", handleLoadedMetadata);
@@ -1320,9 +1323,25 @@ window.SoapyPanels = window.SoapyPanels || {};
         runtime.primeMutedBefore = mutedBeforePrime;
 
         var finished = false;
+        var primeTimer = null;
+        var primeCallback = null;
+        function cancelPrimeCallbacks() {
+          if (primeTimer != null) clearTimeout(primeTimer);
+          if (primeCallback != null && typeof video.cancelVideoFrameCallback === "function") {
+            video.cancelVideoFrameCallback(primeCallback);
+          }
+          primeTimer = null;
+          primeCallback = null;
+          runtime.cancelFirstFramePrime = null;
+        }
+        runtime.cancelFirstFramePrime = function () {
+          finished = true;
+          cancelPrimeCallbacks();
+        };
         function finishPrime() {
           if (finished) return;
           finished = true;
+          cancelPrimeCallbacks();
           var restoreMuted =
             typeof runtime.primeMutedBefore === "boolean"
               ? runtime.primeMutedBefore
@@ -1344,7 +1363,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         var frameCallbackRegistered = false;
         if (typeof video.requestVideoFrameCallback === "function") {
           try {
-            video.requestVideoFrameCallback(function () {
+            primeCallback = video.requestVideoFrameCallback(function () {
               finishPrime();
             });
             frameCallbackRegistered = true;
@@ -1353,33 +1372,20 @@ window.SoapyPanels = window.SoapyPanels || {};
           }
         }
 
+        // Detached/offscreen videos may never deliver a frame callback. Bound
+        // preparation even when that API exists, without stopping user playback.
+        primeTimer = setTimeout(finishPrime, frameCallbackRegistered ? 250 : 80);
         var playResult = null;
         try {
           video.muted = true;
           playResult = video.play();
         } catch (_playError) {
-          runtime.firstFramePriming = false;
-          video.muted = mutedBeforePrime;
-          runtime.primeMutedBefore = null;
+          finishPrime();
           return;
         }
 
-        if (!frameCallbackRegistered) {
-          setTimeout(finishPrime, 80);
-        }
-
         if (playResult && typeof playResult.catch === "function") {
-          playResult.catch(function () {
-            var restoreMuted =
-              typeof runtime.primeMutedBefore === "boolean"
-                ? runtime.primeMutedBefore
-                : mutedBeforePrime;
-            runtime.firstFramePriming = false;
-            video.muted = restoreMuted;
-            runtime.primeMutedBefore = null;
-            syncVideoEntryState(entry);
-            syncVideoControlValues(entry);
-          });
+          playResult.catch(finishPrime);
         }
       }
 
@@ -7543,6 +7549,7 @@ window.SoapyPanels = window.SoapyPanels || {};
           if (continuousMediaVisible === false) {
             if (continuousPausedVideos.has(entry)) continuousPausedVideos.delete(entry);
             else continuousPausedVideos.set(entry, video);
+            if (runtime) runtime.userPlaybackRequested = continuousPausedVideos.has(entry);
             syncVideoEntryState(entry); syncVideoControlValues(entry); return;
           }
 
@@ -108410,7 +108417,8 @@ window.SoapyPanels = window.SoapyPanels || {};
           var video = getVideoRuntime(entry);
           if (!video || !video.video) return;
           if (!visible && !video.video.paused) {
-            continuousPausedVideos.set(entry, video.video);
+            if (!video.firstFramePriming || video.userPlaybackRequested)
+              continuousPausedVideos.set(entry, video.video);
             video.video.pause();
           } else if (visible && continuousPausedVideos.has(entry)) {
             continuousPausedVideos.delete(entry);
@@ -110005,6 +110013,7 @@ window.SoapyPanels = window.SoapyPanels || {};
                 name: entry && entry.name,
                 selected: !!(entry && entry.id === state.selectedBgImageId),
                 hasRuntime: !!runtime,
+                firstFramePriming: !!(runtime && runtime.firstFramePriming),
                 paused: video ? video.paused : entry && entry.videoPaused !== false,
                 muted:
                   runtime &&
@@ -112565,8 +112574,8 @@ window.SoapyPanels = window.SoapyPanels || {};
         return languageReadyPromise;
       }
 
-      var APP_VERSION = "1.2.1-rc.4";
-      var APP_RELEASE_DATE = "12/23/2026";
+      var APP_VERSION = "1.2.1-rc.5";
+      var APP_RELEASE_DATE = "12/24/2026";
       var HELP_DOCS = {
         privacy: {
           id: "privacy",

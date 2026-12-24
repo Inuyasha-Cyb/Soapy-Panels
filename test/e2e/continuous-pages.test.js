@@ -646,7 +646,10 @@ test(
       // Initial frame preparation briefly plays the video. Wait for that work
       // to finish before issuing the single user Play action under test.
       await s.page.waitForFunction(
-        () => window.SoapyPanels.debug.video.getEntries()[0].paused,
+        () => {
+          const video = window.SoapyPanels.debug.video.getEntries()[0];
+          return video.paused && !video.firstFramePriming;
+        },
       );
       await s.page.evaluate(() => window.SoapyPanels.debug.video.togglePlayback('video'));
       await s.page.waitForFunction(

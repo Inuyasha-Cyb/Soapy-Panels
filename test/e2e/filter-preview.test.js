@@ -163,3 +163,43 @@ test('fallback frame scheduling and full-resolution exports remain functional', 
     assert.deepEqual(session.errors, []);
   } finally { await closeTestApp(session); }
 });
+
+
+test('missing video frame callbacks finish preparation and preserve explicit playback', { timeout: 60000 }, async () => {
+  let session;
+  try {
+    session = await launchTestApp();
+    const { page } = session;
+    await dismissStartupOverlays(page);
+    const data = await makeVideo(page, 320, 180);
+    await page.evaluate(() => {
+      let nextId = 0;
+      HTMLVideoElement.prototype.requestVideoFrameCallback = () => ++nextId;
+      HTMLVideoElement.prototype.cancelVideoFrameCallback = () => {};
+    });
+    await page.evaluate(data => window.SoapyPanels.debug.video.addDataUrlAsBackground(data, {
+      id: 'prime-idle', reset: true, canvasWidth: 320, canvasHeight: 180,
+    }), data);
+    await page.waitForFunction(() => {
+      const video = window.SoapyPanels.debug.video.getEntries()[0];
+      return video.paused && !video.firstFramePriming;
+    }, null, { timeout: 5000 });
+    const priming = await page.evaluate(async data => {
+      const video = window.SoapyPanels.debug.video;
+      await video.addDataUrlAsBackground(data, {
+        id: 'prime-play', reset: true, canvasWidth: 320, canvasHeight: 180,
+      });
+      const preparing = video.getEntries()[0].firstFramePriming;
+      video.togglePlayback('prime-play');
+      return preparing;
+    }, data);
+    assert.equal(priming, true);
+    await page.waitForFunction(() => {
+      const video = window.SoapyPanels.debug.video.getEntries()[0];
+      return !video.firstFramePriming && !video.paused && video.currentTime > 0.3;
+    }, null, { timeout: 5000 });
+    await page.evaluate(() => window.SoapyPanels.debug.video.togglePlayback('prime-play'));
+    assert.equal(await page.evaluate(() => window.SoapyPanels.debug.video.getEntries()[0].paused), true);
+    assert.deepEqual(session.errors, []);
+  } finally { await closeTestApp(session); }
+});

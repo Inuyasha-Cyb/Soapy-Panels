@@ -1,6 +1,6 @@
 # Public Linux candidate validation
 
-The rc.4 candidate completes the public Linux-only release. The rc.2 and rc.3 tags were
+The rc.5 candidate is the public Linux-only test release. The rc.2, rc.3, and rc.4 tags were
 retained for traceability after CI blocked publication. Windows source and the
 original branches, tags, issues, and releases are preserved separately in the
 private Windows repository. The public repository imports no previous Git history.
@@ -12,7 +12,10 @@ private Windows repository. The public repository imports no previous Git histor
   languages, both presentations, and the minimum and maximum navigator sizes.
 - Page-presentation menu selection updates immediately. Filmstrip controls use
   the compact layout before translated labels can be clipped. Pressing Play
-  during video first-frame preparation now starts user playback.
+  during video first-frame preparation now starts user playback. Preparation is
+  bounded even if a frame callback never arrives; changing page visibility does
+  not turn preparation into unintended autoplay. A missing-callback regression
+  test also checks that explicit playback survives preparation finishing.
 - Font weight and style use each bubble's own family metadata, independently of
   the current font-picker selection.
 - Image and animation exports await local font registration and loading. Font

@@ -1,6 +1,6 @@
 {
   "name": "soapy-panels",
-  "version": "1.2.1-rc.4",
+  "version": "1.2.1-rc.5",
   "description": "Offline speech-bubble maker and editor for Linux",
   "main": "app/main/index.js",
   "soapyEdition": "linux-community",
