@@ -179,8 +179,15 @@ test(
         (id) => window.SoapyPanels.debug.undo.selectBubble(id),
         beforeKeyboard.id,
       );
-      await page.locator('#pageTabs [aria-selected="true"]').focus();
+      // Adding/renaming updates the document before the next navigator paint.
+      // Wait for the intended tab, rather than focusing a stale selected node.
+      await page.waitForFunction(id => {
+        const tab = document.querySelector(`#pageTabs button[role="tab"][data-page-id="${id}"]`);
+        return tab?.getAttribute('aria-selected') === 'true' && !tab.disabled;
+      }, second);
+      await page.locator(`#pageTabs button[role="tab"][data-page-id="${second}"]`).focus();
       await page.keyboard.press('ArrowLeft');
+      await page.waitForFunction(id => window.SoapyPanels.debug.pages.inspect().activeId === id, first);
       await settled(page);
       assert.equal((await info(page)).activeId, first);
       assert.equal(

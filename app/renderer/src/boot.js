@@ -112574,7 +112574,7 @@ window.SoapyPanels = window.SoapyPanels || {};
         return languageReadyPromise;
       }
 
-      var APP_VERSION = "1.2.1-rc.5";
+      var APP_VERSION = "1.2.1-rc.6";
       var APP_RELEASE_DATE = "12/24/2026";
       var HELP_DOCS = {
         privacy: {

@@ -19,9 +19,9 @@ these assets appear on that release page.
 From the folder containing both files:
 
 ```bash
-sha256sum -c Soapy.Panels-1.2.1-rc.5-x64.AppImage.sha256
-chmod +x Soapy.Panels-1.2.1-rc.5-x64.AppImage
-./Soapy.Panels-1.2.1-rc.5-x64.AppImage
+sha256sum -c Soapy.Panels-1.2.1-rc.6-x64.AppImage.sha256
+chmod +x Soapy.Panels-1.2.1-rc.6-x64.AppImage
+./Soapy.Panels-1.2.1-rc.6-x64.AppImage
 ```
 
 The checksum command must print `OK`. A checksum detects a damaged or mismatched
@@ -54,7 +54,7 @@ If FUSE is unavailable, extract into a new directory containing no previous
 `squashfs-root`, then launch the extracted application:
 
 ```bash
-./Soapy.Panels-1.2.1-rc.5-x64.AppImage --appimage-extract
+./Soapy.Panels-1.2.1-rc.6-x64.AppImage --appimage-extract
 ./squashfs-root/AppRun
 ```
 
@@ -108,8 +108,8 @@ only the separate packaged smoke commands test sandbox-preserving launch.
 `npm run dist:linux` does not publish. It produces exactly these current-version
 assets, even if older versions are present in the output directory:
 
-- `dist/linux/Soapy.Panels-1.2.1-rc.5-x64.AppImage`
-- `dist/linux/Soapy.Panels-1.2.1-rc.5-x64.AppImage.sha256`
+- `dist/linux/Soapy.Panels-1.2.1-rc.6-x64.AppImage`
+- `dist/linux/Soapy.Panels-1.2.1-rc.6-x64.AppImage.sha256`
 
 `npm run checksum:linux` regenerates the checksum after an intentional rebuild;
 `npm run check:artifact:linux` verifies it without rewriting it. Verification

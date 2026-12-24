@@ -1,6 +1,6 @@
 # Public Linux candidate validation
 
-The rc.5 candidate is the public Linux-only test release. The rc.2, rc.3, and rc.4 tags were
+The rc.6 candidate is the public Linux-only test release. The rc.2–rc.5 tags were
 retained for traceability after CI blocked publication. Windows source and the
 original branches, tags, issues, and releases are preserved separately in the
 private Windows repository. The public repository imports no previous Git history.
@@ -43,7 +43,10 @@ for the enforcement scope and the optional external-browser donation exception.
 
 Navigation tests wait for initial video preparation before pressing Play. Page
 deletion tests wait for the dialog-close event and completed document mutation;
-their original behavioral assertions remain unchanged.
+their original behavioral assertions remain unchanged. Keyboard navigation tests
+wait for the intended selected tab to be painted and for navigation to finish.
+The rc.5 runtime passed all 231 UI tests with external networking disabled; rc.6
+changes only that test synchronization and release metadata.
 
 ## Release gates
 
