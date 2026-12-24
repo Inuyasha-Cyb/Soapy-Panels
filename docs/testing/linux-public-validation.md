@@ -1,7 +1,7 @@
 # Public Linux candidate validation
 
-The rc.3 candidate completes the public Linux-only release. The rc.2 tag was
-retained for traceability after its CI validation blocked publication. Windows source and the
+The rc.4 candidate completes the public Linux-only release. The rc.2 and rc.3 tags were
+retained for traceability after CI blocked publication. Windows source and the
 original branches, tags, issues, and releases are preserved separately in the
 private Windows repository. The public repository imports no previous Git history.
 
@@ -37,6 +37,10 @@ Electron request filtering and NetLog cover Chromium networking, not all possibl
 native or Node connections. Network-isolated execution establishes that the tested
 workflows have no internet dependency. See [the offline architecture](../architecture/offline.md)
 for the enforcement scope and the optional external-browser donation exception.
+
+Navigation tests wait for initial video preparation before pressing Play. Page
+deletion tests wait for the dialog-close event and completed document mutation;
+their original behavioral assertions remain unchanged.
 
 ## Release gates
 

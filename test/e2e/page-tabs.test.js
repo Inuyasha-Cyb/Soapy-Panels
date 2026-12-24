@@ -190,10 +190,13 @@ test(
       await page.click('#pageMenuButton');
       await page.click('[data-page-action="delete"]');
       await page.locator('.page-dialog button[type="button"]').click();
+      await page.locator('.page-dialog').waitFor({ state: 'detached' });
       assert.equal((await info(page)).pages.length, 2);
       await page.click('#pageMenuButton');
       await page.click('[data-page-action="delete"]');
       await page.locator('.page-dialog button[type="submit"]').click();
+      await page.locator('.page-dialog').waitFor({ state: 'detached' });
+      await page.waitForFunction(() => window.SoapyPanels.debug.pages.inspect().pages.length === 1);
       await settled(page);
       assert.equal((await info(page)).pages.length, 1);
       assert.equal((await info(page)).activeId, second);

@@ -642,10 +642,13 @@ test(
           canvasHeight: 1200,
         });
         debug.pages.layout('continuous');
-        if (!debug.video.getEntries()[0].paused)
-          debug.video.togglePlayback('video');
-        debug.video.togglePlayback('video');
       }, data);
+      // Initial frame preparation briefly plays the video. Wait for that work
+      // to finish before issuing the single user Play action under test.
+      await s.page.waitForFunction(
+        () => window.SoapyPanels.debug.video.getEntries()[0].paused,
+      );
+      await s.page.evaluate(() => window.SoapyPanels.debug.video.togglePlayback('video'));
       await s.page.waitForFunction(
         () => !window.SoapyPanels.debug.video.getEntries()[0].paused,
       );

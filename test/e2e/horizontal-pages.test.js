@@ -561,10 +561,11 @@ test(
         await new Promise((resolve) =>
           requestAnimationFrame(() => requestAnimationFrame(resolve)),
         );
-        if (!debug.video.getEntries()[0].paused)
-          debug.video.togglePlayback('video');
-        debug.video.togglePlayback('video');
       }, data);
+      await s.page.waitForFunction(
+        () => window.SoapyPanels.debug.video.getEntries()[0].paused,
+      );
+      await s.page.evaluate(() => window.SoapyPanels.debug.video.togglePlayback('video'));
       await s.page.waitForFunction(
         () => !window.SoapyPanels.debug.video.getEntries()[0].paused,
       );
