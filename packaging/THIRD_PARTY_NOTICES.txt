@@ -1,5 +1,5 @@
 Soapy Panels — Third-Party Notices
-Generated: 2026-12-24
+Generated: 2026-12-26
 
 This application bundles third-party software. The following notices are provided for compliance.
 
@@ -1315,7 +1315,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-soapy-panels@1.2.1-rc.6
+soapy-panels@1.2.1-rc.7
 License: Apache-2.0
 
                                  Apache License

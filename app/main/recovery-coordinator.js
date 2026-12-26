@@ -3,8 +3,17 @@ const { constants } = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
-function recoveryError(code, message) {
-  return Object.assign(new Error(message), { code });
+function sqliteBusy(error) {
+  return (
+    error.errcode === 5 ||
+    error.errcode === 6 ||
+    /database is locked/.test(error.message)
+  );
+}
+function recoveryError(code, message, cause) {
+  return Object.assign(new Error(message, cause ? { cause } : undefined), {
+    code,
+  });
 }
 async function realDirectory(io, file, create = false) {
   if (create) await io.mkdir(file, { recursive: true, mode: 0o700 });
@@ -73,7 +82,17 @@ function createRecoveryCoordinator(root, options = {}) {
     }
     let controlBytes = 0;
     for await (const entry of await io.opendir(control)) {
-      const part = await io.lstat(path.join(control, entry.name));
+      let part;
+      try {
+        part = await io.lstat(path.join(control, entry.name));
+      } catch (error) {
+        // Another process can finish a transaction after directory enumeration.
+        // SQLite removes its rollback journal on commit; a vanished journal has
+        // no bytes to count. All existing entries still receive safety checks.
+        if (error.code === 'ENOENT' && entry.name === 'quota.sqlite-journal')
+          continue;
+        throw error;
+      }
       if (!part.isFile() || part.isSymbolicLink() || part.nlink !== 1)
         throw recoveryError(
           'RECOVERY_UNSAFE',
@@ -121,11 +140,7 @@ function createRecoveryCoordinator(root, options = {}) {
       try {
         db = await open();
       } catch (error) {
-        if (
-          error.errcode === 5 ||
-          error.errcode === 6 ||
-          /database is locked/.test(error.message)
-        ) {
+        if (sqliteBusy(error)) {
           if (wait && Date.now() < deadline) {
             await delay(25);
             continue;
@@ -139,12 +154,30 @@ function createRecoveryCoordinator(root, options = {}) {
         throw recoveryError(
           'RECOVERY_IO',
           'Recovery storage could not be coordinated.',
+          error,
         );
       }
     }
     try {
       const result = await task();
-      db.exec('COMMIT');
+      // BEGIN IMMEDIATE excludes other writers, but an existing reader can
+      // still delay COMMIT. Retry only the commit: the task may already have
+      // written durable files and must never be executed twice.
+      const commitDeadline = Date.now() + 5000;
+      while (true) {
+        try {
+          db.exec('COMMIT');
+          break;
+        } catch (error) {
+          if (!sqliteBusy(error)) throw error;
+          if (Date.now() >= commitDeadline)
+            throw recoveryError(
+              'RECOVERY_BUSY',
+              'Recovery storage is busy. Please retry.',
+            );
+          await delay(25);
+        }
+      }
       return result;
     } finally {
       try {

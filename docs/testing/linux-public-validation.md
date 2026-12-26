@@ -1,6 +1,6 @@
 # Public Linux candidate validation
 
-The rc.6 candidate is the public Linux-only test release. The rc.2–rc.5 tags were
+The rc.7 candidate is the public Linux-only test release. The rc.2–rc.6 tags were
 retained for traceability after CI blocked publication. Windows source and the
 original branches, tags, issues, and releases are preserved separately in the
 private Windows repository. The public repository imports no previous Git history.
@@ -45,8 +45,13 @@ Navigation tests wait for initial video preparation before pressing Play. Page
 deletion tests wait for the dialog-close event and completed document mutation;
 their original behavioral assertions remain unchanged. Keyboard navigation tests
 wait for the intended selected tab to be painted and for navigation to finish.
-The rc.5 runtime passed all 231 UI tests with external networking disabled; rc.6
-changes only that test synchronization and release metadata.
+The rc.5 runtime passed all 231 UI tests with external networking disabled.
+The rc.6 candidate corrected keyboard-test synchronization. The rc.7 candidate
+also handles a temporary SQLite reader lock at recovery commit without repeating
+the completed task. A deterministic integration test holds that reader lock; the
+concurrent-session test now checks admission separately from fail-fast writes.
+Recovery also tolerates SQLite removing its rollback journal between directory
+enumeration and inspection, while retaining safety checks for existing entries.
 
 ## Release gates
 

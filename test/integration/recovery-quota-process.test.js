@@ -47,18 +47,29 @@ test(
     );
     const children = [];
     const script = `const {createRecoveryStore}=require(process.argv[1]); const s=createRecoveryStore(process.argv[2],{maxSessions:1});
-    (async()=>{try{const id=await s.start(1);await s.write(1,id,JSON.parse(process.argv[3]));process.send({ok:true,id});}catch(e){process.send({ok:false,code:e.code});}process.on('message',()=>{});})().catch(e=>{console.error(e);process.exit(1)});`;
+    (async()=>{let id;try{id=await s.start(1);process.send({ok:true,id});}catch(e){process.send({ok:false,code:e.code,message:e.message,cause:e.cause?.message});}process.on('message',async()=>{try{await s.write(1,id,JSON.parse(process.argv[3]));process.send({ok:true});}catch(e){process.send({ok:false,code:e.code,message:e.message});}});})().catch(e=>{console.error(e);process.exit(1)});`;
     try {
       const results = await Promise.all([
         launch(root, script, [JSON.stringify(value)]),
         launch(root, script, [JSON.stringify(value)]),
       ]);
       children.push(...results.map((r) => r.child));
-      assert.equal(results.filter((r) => r.response.ok).length, 1);
+      assert.equal(
+        results.filter((r) => r.response.ok).length,
+        1,
+        JSON.stringify(results.map((r) => r.response)),
+      );
       assert.equal(
         results.find((r) => !r.response.ok).response.code,
         'RECOVERY_SESSION_LIMIT',
+        JSON.stringify(results.map((r) => r.response)),
       );
+      // Admission is the race under test. Snapshot writes intentionally fail
+      // fast on contention, so write after both admissions have completed.
+      const winner = results.find((r) => r.response.ok);
+      const written = once(winner.child, 'message');
+      winner.child.send('write');
+      assert.deepEqual((await written)[0], { ok: true });
       const store = createRecoveryStore(root, { maxSessions: 1 });
       assert.equal((await store.list()).sessions.length, 0);
       await assert.rejects(
@@ -168,3 +179,74 @@ test(
     }
   },
 );
+
+test(
+  'a reader delaying the coordinator commit does not repeat a completed task',
+  { timeout: 10000 },
+  async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const {
+      createRecoveryCoordinator,
+    } = require('../../app/main/recovery-coordinator');
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'soapy-recovery-commit-'),
+    );
+    const control = path.join(root, '.control');
+    await fs.mkdir(control);
+    const reader = new DatabaseSync(path.join(control, 'quota.sqlite'));
+    let timer;
+    try {
+      // A valid version-zero database makes the coordinator's initialization a
+      // real write. The reader permits BEGIN IMMEDIATE but blocks its COMMIT.
+      reader.exec('PRAGMA user_version=0; BEGIN');
+      assert.equal(reader.prepare('PRAGMA user_version').get().user_version, 0);
+      let calls = 0;
+      const coordinator = createRecoveryCoordinator(root);
+      const result = await coordinator.run(() => {
+        calls++;
+        timer = setTimeout(() => reader.exec('ROLLBACK'), 100);
+        return 'completed';
+      }, true);
+      assert.equal(result, 'completed');
+      assert.equal(calls, 1);
+      assert.equal(reader.isTransaction, false);
+      assert.equal(reader.prepare('PRAGMA user_version').get().user_version, 1);
+      assert.equal(await coordinator.run(() => 'next', true), 'next');
+    } finally {
+      clearTimeout(timer);
+      reader.close();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test('a rollback journal removed after enumeration does not block recovery coordination', async () => {
+  const {
+    createRecoveryCoordinator,
+  } = require('../../app/main/recovery-coordinator');
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), 'soapy-recovery-journal-'),
+  );
+  const control = path.join(root, '.control');
+  const journal = path.join(control, 'quota.sqlite-journal');
+  await fs.mkdir(control);
+  await fs.writeFile(journal, '');
+  let removed = false;
+  const io = {
+    ...fs,
+    lstat: async (file) => {
+      if (file === journal && !removed) {
+        removed = true;
+        await fs.unlink(journal);
+      }
+      return fs.lstat(file);
+    },
+  };
+  try {
+    const coordinator = createRecoveryCoordinator(root, { fs: io });
+    assert.equal(await coordinator.run(() => 'completed', true), 'completed');
+    assert.equal(removed, true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
