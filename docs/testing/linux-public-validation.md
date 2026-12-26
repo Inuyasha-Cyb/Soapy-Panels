@@ -1,6 +1,6 @@
 # Public Linux candidate validation
 
-The rc.8 candidate is the public Linux-only test release. The rc.2–rc.7 tags were
+The rc.9 candidate is the public Linux-only test release. The rc.2–rc.8 tags were
 retained for traceability after CI blocked publication. Windows source and the
 original branches, tags, issues, and releases are preserved separately in the
 private Windows repository. The public repository imports no previous Git history.
@@ -53,6 +53,9 @@ the completed task. A deterministic integration test holds that reader lock; the
 concurrent-session test now checks admission separately from fail-fast writes.
 Recovery also tolerates SQLite removing its rollback journal between directory
 enumeration and inspection, while retaining safety checks for existing entries.
+
+The rc.8 UI shards all passed. The rc.9 candidate also preserves the executable
+Git mode of the AppRun launcher and publishing hook in a clean public checkout.
 
 ## Release gates
 
