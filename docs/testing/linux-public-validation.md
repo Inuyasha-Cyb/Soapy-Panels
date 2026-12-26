@@ -1,6 +1,6 @@
 # Public Linux candidate validation
 
-The rc.7 candidate is the public Linux-only test release. The rc.2–rc.6 tags were
+The rc.8 candidate is the public Linux-only test release. The rc.2–rc.7 tags were
 retained for traceability after CI blocked publication. Windows source and the
 original branches, tags, issues, and releases are preserved separately in the
 private Windows repository. The public repository imports no previous Git history.
@@ -45,6 +45,7 @@ Navigation tests wait for initial video preparation before pressing Play. Page
 deletion tests wait for the dialog-close event and completed document mutation;
 their original behavioral assertions remain unchanged. Keyboard navigation tests
 wait for the intended selected tab to be painted and for navigation to finish.
+The color-popup test waits for project reopening to finish before editing artwork.
 The rc.5 runtime passed all 231 UI tests with external networking disabled.
 The rc.6 candidate corrected keyboard-test synchronization. The rc.7 candidate
 also handles a temporary SQLite reader lock at recovery commit without repeating
@@ -56,11 +57,13 @@ enumeration and inspection, while retaining safety checks for existing entries.
 ## Release gates
 
 The [Linux release workflow](../../.github/workflows/release-linux-appimage.yml)
-runs source checks, unit and integration tests, the complete UI suite, release
+runs source checks, unit and integration tests, the complete UI suite in four
+independent shards, release
 linting, license checks, dependency audits, package inspection, and artifact
 validation. It builds on Ubuntu 22.04, then validates normal AppImage startup and
 extraction fallback on both Ubuntu 22.04 and 24.04. Publishing requires all jobs
-to pass. Existing published release assets are never overwritten by the workflow.
+to pass, including every UI shard. Packaging and compatibility checks run alongside
+the UI suite. Existing published release assets are never overwritten by the workflow.
 
 Build-only dependency overrides pin patched `tar` and `plist` versions required
 by the build security gate. The Linux packaging path is tested with these versions;

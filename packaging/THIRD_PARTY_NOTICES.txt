@@ -1315,7 +1315,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-soapy-panels@1.2.1-rc.7
+soapy-panels@1.2.1-rc.8
 License: Apache-2.0
 
                                  Apache License

@@ -215,7 +215,13 @@ test('Linux popup commits one undoable edit, saves/reopens it and samples large 
     await page.click('#menu-file');
     await page.click('#mi-open');
     await (await chooser).setFiles(destination);
-    await page.waitForFunction(() => window.SoapyPanels.debug.video.takeProjectSnapshot().bg.color === '#35a06c');
+    // The background is assigned before the async document restore finishes.
+    // Wait for the completed load before adding artwork or opening its editor.
+    await page.waitForFunction(() =>
+      window.SoapyPanels.debug.video.takeProjectSnapshot().bg.color === '#35a06c' &&
+      !window.SoapyPanels.debug.projectIO.isBusy() &&
+      !window.SoapyPanels.debug.pages.inspect().busy &&
+      !window.SoapyPanels.debug.undo.captureState().historyRestoreActive);
 
     await page.evaluate(async () => {
       const image = document.createElement('canvas'); image.width = image.height = 2;
