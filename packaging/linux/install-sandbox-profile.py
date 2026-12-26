@@ -52,20 +52,22 @@ def main():
         # Compile without loading kernel policy or modifying the parser cache.
         subprocess.run([str(compiler), '--skip-kernel-load', '--skip-cache', str(staged)], check=True)
         created = False
-        if not args.temporary:
-            try:
-                fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-            except FileExistsError:
-                info = destination.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or destination.read_text(encoding='utf-8') != profile:
-                    raise RuntimeError(f'Refusing to replace an existing customized or unsafe profile: {destination}')
-            else:
-                created = True
-                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                    stream.write(profile)
-                    stream.flush()
-                    os.fsync(stream.fileno())
         try:
+            if not args.temporary:
+                try:
+                    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                except FileExistsError:
+                    info = destination.lstat()
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                            info.st_nlink != 1 or info.st_mode & 0o022 or
+                            destination.read_text(encoding='utf-8') != profile):
+                        raise RuntimeError(f'Refusing to replace an existing customized or unsafe profile: {destination}')
+                else:
+                    created = True
+                    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                        stream.write(profile)
+                        stream.flush()
+                        os.fsync(stream.fileno())
             subprocess.run([str(compiler), '--replace', '--skip-cache', str(staged)], check=True)
         except Exception:
             if created:

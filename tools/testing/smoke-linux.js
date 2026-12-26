@@ -62,6 +62,17 @@ async function main() {
       assert.ok(['1', '1.5', '2'].includes(process.env.SOAPY_TEST_SCALE_FACTOR));
       args.push(`--force-device-scale-factor=${process.env.SOAPY_TEST_SCALE_FACTOR}`);
     }
+    if (process.env.SOAPY_LINUX_SETUP_APPARMOR === '1') {
+      // Explicit opt-in on disposable CI hosts. Authorize only the executable
+      // being tested; leave the global namespace restriction and sandbox intact.
+      const target = mode === 'extracted'
+        ? path.join(path.dirname(executablePath), 'soapy-panels') : executablePath;
+      const setupArgs = ['-n', '/usr/bin/python3', path.join(root, 'packaging/linux/install-sandbox-profile.py')];
+      if (mode === 'extracted') setupArgs.push('--temporary');
+      setupArgs.push(target);
+      console.log(execFileSync('sudo', setupArgs, { encoding: 'utf8', timeout: 30000 }));
+      report.appArmorAuthorization = 'per-executable';
+    }
     app = await electron.launch({ executablePath, args, env, timeout: 45000 });
     child = app.process();
     child.stdout?.on('data', data => { log += data; });

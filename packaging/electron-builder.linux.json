@@ -24,7 +24,18 @@
     }
   ],
   "extraFiles": [
-    { "from": "packaging/linux/AppRun", "to": "AppRun" }
+    {
+      "from": "packaging/linux/AppRun",
+      "to": "AppRun"
+    },
+    {
+      "from": "packaging/linux/install-sandbox-profile.py",
+      "to": "install-sandbox-profile.py"
+    },
+    {
+      "from": "docs/linux-sandbox.md",
+      "to": "SANDBOX_SETUP.md"
+    }
   ],
   "appImage": {
     "executableArgs": []
@@ -35,9 +46,18 @@
   },
   "linux": {
     "syncDesktopName": true,
-    "desktop": { "entry": { "StartupWMClass": "com.soapy.panels" } },
+    "desktop": {
+      "entry": {
+        "StartupWMClass": "com.soapy.panels"
+      }
+    },
     "target": [
-      { "target": "AppImage", "arch": ["x64"] }
+      {
+        "target": "AppImage",
+        "arch": [
+          "x64"
+        ]
+      }
     ],
     "artifactName": "Soapy.Panels-${version}-x64.${ext}",
     "icon": "packaging/assets/icons/icon.png",

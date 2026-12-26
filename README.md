@@ -152,3 +152,6 @@ Generated output belongs under `out/` and `dist/` and is not committed.
 Soapy Panels is licensed under Apache License 2.0. See `LICENSE`, `NOTICE`,
 `ASSET_LICENSES.md`, and `TRADEMARKS.md`. See `SECURITY.md` for reporting a
 security vulnerability and `CONTRIBUTING.md` for contribution guidance.
+
+Ubuntu 24.04 may require the bundled [offline sandbox setup](docs/linux-sandbox.md)
+before its first launch. The editor does not request administrator access itself.

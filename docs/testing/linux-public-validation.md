@@ -1,6 +1,6 @@
 # Public Linux candidate validation
 
-The rc.9 candidate is the public Linux-only test release. The rc.2–rc.8 tags were
+The rc.10 candidate is the public Linux-only test release. The rc.2–rc.9 tags were
 retained for traceability after CI blocked publication. Windows source and the
 original branches, tags, issues, and releases are preserved separately in the
 private Windows repository. The public repository imports no previous Git history.
@@ -56,6 +56,8 @@ enumeration and inspection, while retaining safety checks for existing entries.
 
 The rc.8 UI shards all passed. The rc.9 candidate also preserves the executable
 Git mode of the AppRun launcher and publishing hook in a clean public checkout.
+The rc.10 candidate bundles offline, per-executable AppArmor setup for Ubuntu
+24.04 hosts that restrict sandbox namespaces; it never runs automatically.
 
 ## Release gates
 
@@ -64,7 +66,9 @@ runs source checks, unit and integration tests, the complete UI suite in four
 independent shards, release
 linting, license checks, dependency audits, package inspection, and artifact
 validation. It builds on Ubuntu 22.04, then validates normal AppImage startup and
-extraction fallback on both Ubuntu 22.04 and 24.04. Publishing requires all jobs
+extraction fallback on both Ubuntu 22.04 and 24.04. Ubuntu 24.04 uses the bundled
+per-executable AppArmor authorization helper, keeping the global namespace
+restriction and Chromium sandbox enabled. Publishing requires all jobs
 to pass, including every UI shard. Packaging and compatibility checks run alongside
 the UI suite. Existing published release assets are never overwritten by the workflow.
 

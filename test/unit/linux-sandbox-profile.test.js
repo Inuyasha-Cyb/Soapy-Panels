@@ -19,7 +19,7 @@ test('sandbox profile grants namespaces to one exact executable, including paths
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /profile soapy-panels-[a-f0-9]{64} /);
     assert.ok(result.stdout.includes(`"${file}" flags=(unconfined)`));
-    assert.match(result.stdout, /\{\n  userns,\n\}/);
+    assert.match(result.stdout, /\{\n {2}userns,\n\}/);
     assert.equal(preview(file).stdout, result.stdout);
   });
 });

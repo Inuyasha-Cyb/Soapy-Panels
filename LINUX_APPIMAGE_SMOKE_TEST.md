@@ -7,7 +7,9 @@ on the user's computer. It does not install a menu shortcut or an automatic upda
 
 Ubuntu 22.04 and 24.04 are the CI compatibility targets. A passing local test on a
 derivative is not a substitute for those checks. Desktop sessions and host sandbox
-policies must also be validated before publication.
+policies must also be validated before publication. Ubuntu 24.04 validation uses
+the bundled [per-executable sandbox setup](docs/linux-sandbox.md), keeping the
+global restriction enabled.
 
 ## Download, verify and launch
 
@@ -19,9 +21,9 @@ these assets appear on that release page.
 From the folder containing both files:
 
 ```bash
-sha256sum -c Soapy.Panels-1.2.1-rc.9-x64.AppImage.sha256
-chmod +x Soapy.Panels-1.2.1-rc.9-x64.AppImage
-./Soapy.Panels-1.2.1-rc.9-x64.AppImage
+sha256sum -c Soapy.Panels-1.2.1-rc.10-x64.AppImage.sha256
+chmod +x Soapy.Panels-1.2.1-rc.10-x64.AppImage
+./Soapy.Panels-1.2.1-rc.10-x64.AppImage
 ```
 
 The checksum command must print `OK`. A checksum detects a damaged or mismatched
@@ -54,7 +56,7 @@ If FUSE is unavailable, extract into a new directory containing no previous
 `squashfs-root`, then launch the extracted application:
 
 ```bash
-./Soapy.Panels-1.2.1-rc.9-x64.AppImage --appimage-extract
+./Soapy.Panels-1.2.1-rc.10-x64.AppImage --appimage-extract
 ./squashfs-root/AppRun
 ```
 
@@ -64,8 +66,8 @@ AppImage; it does not bypass sandbox restrictions.
 The release launcher preserves Chromium's sandbox. A message about user
 namespaces, AppArmor, or an unusable sandbox is a host compatibility failure,
 not a missing FUSE dependency. Record the distribution, desktop session and
-terminal output. Resolve application-specific sandbox policy with the distro or
-system administrator before treating that host as supported. Do not use
+terminal output. Follow the bundled [offline setup instructions](docs/linux-sandbox.md)
+or consult your system administrator. Do not use
 `--no-sandbox` or globally disable AppArmor to make a release validation pass.
 See the [AppImage sandbox explanation](https://docs.appimage.org/user-guide/troubleshooting/electron-sandboxing.html).
 
@@ -108,8 +110,8 @@ only the separate packaged smoke commands test sandbox-preserving launch.
 `npm run dist:linux` does not publish. It produces exactly these current-version
 assets, even if older versions are present in the output directory:
 
-- `dist/linux/Soapy.Panels-1.2.1-rc.9-x64.AppImage`
-- `dist/linux/Soapy.Panels-1.2.1-rc.9-x64.AppImage.sha256`
+- `dist/linux/Soapy.Panels-1.2.1-rc.10-x64.AppImage`
+- `dist/linux/Soapy.Panels-1.2.1-rc.10-x64.AppImage.sha256`
 
 `npm run checksum:linux` regenerates the checksum after an intentional rebuild;
 `npm run check:artifact:linux` verifies it without rewriting it. Verification

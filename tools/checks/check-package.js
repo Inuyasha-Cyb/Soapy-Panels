@@ -250,6 +250,13 @@ const storeRuntimeEntries = [
     if (fs.readFileSync(launcher, 'utf8') !== fs.readFileSync(path.join(root, 'packaging/linux/AppRun'), 'utf8')) {
       fail('Linux launcher must preserve sandboxing and match packaging/linux/AppRun');
     }
+    for (const [name, source] of [
+      ['install-sandbox-profile.py', 'packaging/linux/install-sandbox-profile.py'],
+      ['SANDBOX_SETUP.md', 'docs/linux-sandbox.md'],
+    ]) {
+      if (!fs.readFileSync(path.join(unpackedPath, name)).equals(fs.readFileSync(path.join(root, source))))
+        fail(`Bundled sandbox setup must match ${source}`);
+    }
     for (const name of ['LICENSE.electron.txt', 'LICENSES.chromium.html']) {
       if (!fs.statSync(path.join(unpackedPath, name)).size) fail(`missing runtime license ${name}`);
     }

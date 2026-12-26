@@ -132,14 +132,23 @@ jobs:
           chmod +x "dist/linux/$APPIMAGE_NAME"
           npm run check:artifact:linux
       - name: Test normal launch and extraction fallback using the same AppImage
+        env:
+          SOAPY_LINUX_SETUP_APPARMOR: ${{ matrix.os == 'ubuntu-24.04' && '1' || '' }}
+          DEBUG: pw:browser
         shell: bash
         run: |
+          if [[ "$SOAPY_LINUX_SETUP_APPARMOR" == '1' ]]; then
+            test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = '1'
+          fi
           result=0
           for mode in appimage extracted; do
             if ! xvfb-run -a -s '-screen 0 1600x1000x24' npm run smoke:linux -- "$mode"; then
               result=1
             fi
           done
+          if [[ "$SOAPY_LINUX_SETUP_APPARMOR" == '1' ]]; then
+            test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = '1'
+          fi
           exit "$result"
       - name: Retain compatibility diagnostics
         if: always()
