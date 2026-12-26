@@ -1,0 +1,45 @@
+name: Diagnose Linux host startup
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: Release workflow run containing the Linux AppImage artifact
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x64-appimage
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+          path: artifact
+      - name: Install desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libfuse2t64
+      - name: Record sandbox policy and direct startup output
+        working-directory: artifact
+        shell: bash
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          for checksum in *.sha256; do sha256sum -c "$checksum"; done
+          for image in *.AppImage; do
+            chmod +x "$image"
+            set +e
+            timeout 12s xvfb-run -a "./$image" --user-data-dir="$RUNNER_TEMP/soapy-diagnostic-mounted"
+            echo "Mounted startup exit code: $? (124 means timeout after startup)"
+            set -e
+            "./$image" --appimage-extract >/dev/null
+            set +e
+            timeout 12s xvfb-run -a ./squashfs-root/AppRun --user-data-dir="$RUNNER_TEMP/soapy-diagnostic-extracted"
+            echo "Extracted startup exit code: $? (124 means timeout after startup)"
+            set -e
+          done
+          sudo dmesg | tail -60
