@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: linux-x64-appimage
@@ -32,11 +33,13 @@ jobs:
           for checksum in *.sha256; do sha256sum -c "$checksum"; done
           for image in *.AppImage; do
             chmod +x "$image"
+            sudo python3 "$GITHUB_WORKSPACE/packaging/linux/install-sandbox-profile.py" --temporary "$PWD/$image"
             set +e
             timeout 12s xvfb-run -a "./$image" --user-data-dir="$RUNNER_TEMP/soapy-diagnostic-mounted"
             echo "Mounted startup exit code: $? (124 means timeout after startup)"
             set -e
             "./$image" --appimage-extract >/dev/null
+            sudo python3 "$GITHUB_WORKSPACE/packaging/linux/install-sandbox-profile.py" --temporary "$PWD/squashfs-root/soapy-panels"
             set +e
             timeout 12s xvfb-run -a ./squashfs-root/AppRun --user-data-dir="$RUNNER_TEMP/soapy-diagnostic-extracted"
             echo "Extracted startup exit code: $? (124 means timeout after startup)"
