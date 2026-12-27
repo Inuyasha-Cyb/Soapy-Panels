@@ -1,0 +1,98 @@
+# Linux desktop qualification
+
+Automated native Wayland checks are required for every release. Stable releases
+also require the manual checks below on **Ubuntu 24.04 GNOME** and **Kubuntu 24.04
+KDE Plasma**, using Wayland sessions. Other desktops, including Zorin GNOME, can
+provide supplementary evidence but do not replace either required environment.
+
+## Automated Wayland checks
+
+Install the test tools listed in the release workflow, build/download the candidate
+AppImage and its checksum, then run:
+
+```sh
+python3 tools/testing/run-wayland.py appimage --scale 1
+python3 tools/testing/run-wayland.py extracted --scale 1
+python3 tools/testing/run-wayland.py appimage --scale 2
+python3 tools/testing/run-wayland.py extracted --scale 2
+```
+
+`SOAPY_LINUX_OUTPUT_DIR` selects an alternative build directory. Reports go under
+`out/linux-validation/wayland/scale-N/`, or `SOAPY_LINUX_REPORT_DIR/scale-N/`.
+The runner creates a network namespace with only loopback enabled, a private D-Bus
+session, Xvfb, and Weston with software compositing. **Only Weston uses X11**;
+Electron has no `DISPLAY`, explicitly requests Wayland, and must emit native
+Wayland surface commits. Observed device scaling must equal the compositor scale.
+No Xwayland fallback or forced Chromium scale factor is accepted.
+
+The runner uses a real non-root UID and keeps Chromium's sandbox enabled. On
+disposable GitHub runners, `SOAPY_LINUX_SETUP_APPARMOR=1` enables the existing
+per-executable authorization helper; global namespace restrictions remain enabled.
+Local runs use user/network namespaces and do not automatically change host policy.
+If local policy blocks the sandbox, follow the documented sandbox setup or use CI;
+do not add `--no-sandbox` or weaken the assertion.
+
+These are packaged application tests. Their file picker selections are simulated;
+they do not qualify native dialogs, physical GPUs, input methods or fractional
+desktop scaling. Dependencies are installed before runtime network isolation.
+
+## Candidate preparation
+
+1. Download the candidate AppImage, matching `.sha256`, and
+   `desktop-validation.json` attached to its release/draft.
+2. Verify the checksum and record the exact tag, source commit, checksum and CI run
+   already present in that template. Do not rebuild the candidate or edit its identity.
+3. Use an isolated test profile and synthetic artwork. Record distribution,
+   desktop version, GPU/driver, tester and UTC test date. Verify the desktop session
+   is Wayland. Record whether hardware is virtual or physical in the GPU/driver fields.
+4. Install IBus plus a Japanese/Chinese engine on GNOME, and Fcitx5 plus a
+   Japanese/Chinese engine on KDE. Do this before disabling external networking.
+5. Disable external networking for the session; use local project/media fixtures.
+   Launch as a normal user with Chromium sandboxing enabled. Apply only the
+   documented per-executable sandbox setup if required.
+
+## Required checklist on each desktop
+
+Each case must be marked `passed`, `failed`, or `not-tested`. A case passes only
+when **every step in its row** passes. Record reproduction steps and screenshot/log
+references for every failure. Never substitute DOM events for desktop input here.
+
+| Record case | Procedure and expected result |
+| --- | --- |
+| `launch` | Launch normally and through extraction fallback; load/edit a fixture, save/reopen, and export PNG/JPEG/GIF/MP4. No blank window, crash, missing artwork or internet dependency. |
+| `native-dialogs` | Use actual desktop Open, Save As and export dialogs. Cancel each; retry; replace an existing test file; attempt an unwritable folder. Cancellation/failure must not acknowledge a save, discard recovery or damage existing files. Verify the final destination and extension match the overwrite confirmation. |
+| `scale-100`, `scale-125`, `scale-150`, `scale-200` | Set the desktop's real output scale to that percentage, relaunch if needed, and resize the app. Open File/View menus, color popup and export settings. Inspect text, clipping and popup visibility; draw and select objects; sample known canvas colors with the eyedropper. Coordinates and colors must remain correct. Record the actual desktop setting, not browser emulation. |
+| `mixed-monitors` | Use two physical monitors with different resolutions and scaling. Record both. Move the window between them, maximize/restore, disconnect/reconnect one while editing, and repeat drawing/color/menu checks. The window and controls must remain reachable and input must stay aligned. VM-only/simulated monitor evidence is insufficient. |
+| `drag-and-drop` | Drag local PNG/JPEG/GIF images from the desktop file manager onto the editor. Verify the intended artwork imports and remains correct through save/reopen. |
+| `clipboard` | Copy/paste text and an image between the editor and another local desktop application; verify contents and Unicode. Check cancellation and focus changes do not paste into an unintended control. |
+| `input-method` | Using the actual IBus/Fcitx5 engine, compose Japanese or Chinese text, select candidates, commit, cancel, undo and redo. Check arrow/Enter/Escape and editor shortcuts while composition is active. Verify saved/reopened text matches. Record the framework and engine. |
+| `window-controls` | Resize, maximize/restore, minimize/restore, enter/leave fullscreen, and close/cancel a dirty document. Controls must remain usable and unsaved work protected. |
+
+Missing hardware or an unavailable scale/input method is `not-tested`, not a pass.
+Software-rendered CI does not qualify physical GPU drivers. Physical validation can
+be performed separately from VM-based desktop checks, using the identical AppImage;
+record the actual hardware details and evidence in the same desktop entry.
+
+## Publication and record storage
+
+- Version tags run the existing checks plus the two required Wayland jobs.
+- Test prereleases may publish after automated success. Their notes explicitly list
+  failed and untested manual cases; the attached record initially marks all cases
+  `not-tested` unless matching evidence is already supplied.
+- Stable tags create **draft releases** with candidate bytes and a record template.
+- Complete the template and commit it on the default branch as
+  `docs/testing/desktop-results/vX.Y.Z.json`. Keep its tag, source commit, SHA-256
+  and CI run ID unchanged. A changed binary needs a new candidate and new evidence.
+- Dispatch **Publish desktop-validated Linux stable release** from the default
+  branch with that stable tag. The workflow downloads the existing draft assets,
+  verifies their checksum and source tag, checks the original tag-run jobs, and
+  requires every GNOME/KDE case to pass. It updates the attached record and release
+  notes and publishes the same AppImage bytes; it never rebuilds or replaces them.
+
+The record is a maintainer's documented attestation, not an automatic proof that
+physical testing happened. Missing, failed, simulated, stale or mismatched evidence
+blocks stable publication. Existing published releases are not retroactively certified.
+
+If a desktop defect is found, retain the failed result and fix it with a regression
+test where practical. Test prereleases can disclose it; stable publication remains
+blocked until the required case passes for the replacement candidate.

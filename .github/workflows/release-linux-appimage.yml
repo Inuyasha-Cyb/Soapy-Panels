@@ -158,15 +158,74 @@ jobs:
           if-no-files-found: ignore
           path: out/linux-validation/
 
+  wayland:
+    name: Wayland AppImage (${{ matrix.percent }}%)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scale: 1
+            percent: 100
+          - scale: 2
+            percent: 200
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Wayland test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y weston xvfb xauth dbus-daemon iproute2 util-linux libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libfuse2t64
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x64-appimage
+          path: dist/linux
+      - name: Verify and test the same AppImage under native Wayland
+        env:
+          APPIMAGE_NAME: ${{ needs.build.outputs.appimage }}
+          COMPOSITOR_SCALE: ${{ matrix.scale }}
+          SOAPY_LINUX_SETUP_APPARMOR: '1'
+        shell: bash
+        run: |
+          chmod +x "dist/linux/$APPIMAGE_NAME"
+          npm run check:artifact:linux
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = '1'
+          result=0
+          for mode in appimage extracted; do
+            if ! python3 tools/testing/run-wayland.py "$mode" --scale "$COMPOSITOR_SCALE"; then
+              result=1
+            fi
+          done
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = '1'
+          exit "$result"
+      - name: Retain Wayland evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-wayland-${{ matrix.percent }}
+          if-no-files-found: warn
+          path: out/linux-validation/wayland/
+
   release:
     name: Publish validated tag assets
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, ui, validate]
+    needs: [build, ui, validate, wayland]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           name: linux-x64-appimage
@@ -181,17 +240,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           APPIMAGE_NAME: ${{ needs.build.outputs.appimage }}
           CHECKSUM_NAME: ${{ needs.build.outputs.checksum }}
-        shell: bash
-        run: |
-          appimage_path="dist/linux/$APPIMAGE_NAME"
-          checksum_path="dist/linux/$CHECKSUM_NAME"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "Release already exists; refusing to replace published assets." >&2
-            exit 1
-          else
-            release_flags=(--verify-tag --generate-notes --title "Soapy Panels $GITHUB_REF_NAME")
-            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-              release_flags+=(--prerelease)
-            fi
-            gh release create "$GITHUB_REF_NAME" "$appimage_path" "$checksum_path" "${release_flags[@]}"
-          fi
+        run: node tools/packaging/publish-linux-release.js candidate

@@ -515,7 +515,7 @@ test(
 );
 
 test(
-  'copy retries short writes and keeps failed new output private while releasing staging',
+  'copy retries short writes and preserves existing output on failure while releasing staging',
   {
     skip:
       process.platform === 'win32'
@@ -530,7 +530,7 @@ test(
         ...io,
         open: async (...args) => {
           const handle = await io.open(...args);
-          if (String(args[0]).endsWith('result.mp4')) {
+          if (path.basename(String(args[0])) === 'output.tmp') {
             const write = handle.write.bind(handle);
             handle.write = (buffer, offset, length, position) =>
               fail
@@ -558,15 +558,14 @@ test(
       await io.readFile(destination, 'utf8'),
       'complete short writes',
     );
-    await io.unlink(destination);
     fail = true;
     session = await registry.begin({ filePath: destination }, 1);
     await registry.write(session.sessionId, 1, 0, Buffer.from('secret'));
     await assert.rejects(registry.finish(session.sessionId, 1), {
       code: 'EIO',
     });
-    if (process.platform !== 'win32')
-      assert.equal((await io.stat(destination)).mode & 0o777, 0o600);
+    assert.equal(await io.readFile(destination, 'utf8'), 'complete short writes');
+    assert.equal((await io.readdir(path.dirname(destination))).some(name => name.startsWith('.soapy-export-')), false);
     assert.ok(
       (await entries(stagingRoot)).every((file) => file.endsWith('owner.json')),
     );

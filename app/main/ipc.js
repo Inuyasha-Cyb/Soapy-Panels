@@ -21,6 +21,7 @@ const {
   normalizeExportSaveOptions,
 } = require("./export-save-targets");
 const { createExportStreamSessionRegistry } = require("./export-stream-sessions");
+const { writeExportAtomically, writeAll } = require("./export-atomic");
 const { logMain } = require("./logging");
 const {
   createTrustedIpcRegistrar,
@@ -266,8 +267,9 @@ function registerIpcHandlers(assetStore, options = {}) {
       let filePath = target.filePath;
       while (true) {
         try {
-          await fs.promises.writeFile(filePath, buffer, {
-            flag: target.automatic ? "wx" : "w",
+          await writeExportAtomically(filePath, output => writeAll(output, buffer), {
+            automatic: target.automatic,
+            log: (message, code) => logMain(`${message}: ${code}`),
           });
           return { ok: true, fileName: path.basename(filePath) };
         } catch (error) {

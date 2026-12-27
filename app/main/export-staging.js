@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { createWindowsExportPermissions } = require('./export-private-windows');
+const { writeExportAtomically, writeAll } = require('./export-atomic');
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const RUN = new RegExp(`^([1-9][0-9]*)-(${UUID})$`);
 const FILE = new RegExp(`^${UUID}\\.tmp$`);
@@ -239,44 +240,19 @@ function createExportStaging(root, options = {}) {
     await verify(file);
     if (windows) return permissions.copy(file.tempPath, destination, automatic);
     const noFollow = constants.O_NOFOLLOW || 0;
-    const source = await io.open(file.tempPath, constants.O_RDONLY | noFollow);
-    let output;
-    try {
-      if (!same(file.identity, await source.stat())) throw privacyError();
+    await writeExportAtomically(destination, async output => {
+      const source = await io.open(file.tempPath, constants.O_RDONLY | noFollow);
       try {
-        output = await io.open(destination, 'wx', 0o600);
-        await output.chmod(0o600);
-      } catch (error) {
-        if (automatic || error.code !== 'EEXIST') throw error;
-        output = await io.open(
-          destination,
-          constants.O_WRONLY | noFollow | (constants.O_NONBLOCK || 0),
-        );
-        if (!(await output.stat()).isFile()) throw privacyError();
-        await output.truncate(0);
-      }
-      const buffer = Buffer.alloc(1024 * 1024);
-      let count;
-      while (
-        (count = (await source.read(buffer, 0, buffer.length, null)).bytesRead)
-      ) {
-        let offset = 0;
-        while (offset < count) {
-          const written = (
-            await output.write(buffer, offset, count - offset, null)
-          ).bytesWritten;
-          if (!written) throw new Error('Unable to write exported file.');
-          offset += written;
+        if (!same(file.identity, await source.stat())) throw privacyError();
+        const buffer = Buffer.alloc(1024 * 1024);
+        let count;
+        while ((count = (await source.read(buffer, 0, buffer.length, null)).bytesRead)) {
+          await writeAll(output, buffer.subarray(0, count));
         }
-      }
-      await output.sync();
-    } finally {
-      try {
-        await source.close();
       } finally {
-        if (output) await output.close();
+        await source.close();
       }
-    }
+    }, { fs: options.fs || fs, automatic, log });
   }
   async function dispose() {
     if (!ready) return;

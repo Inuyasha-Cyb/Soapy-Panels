@@ -13,6 +13,7 @@ const { root, version, artifactPath, validateArtifact } = require('../packaging/
 const { sanitizeElectronEnvironment } = require('../development/start-electron');
 const { dismissStartupOverlays } = require('../../test/support/electron-app');
 const { externalRequestsInNetLog } = require('./network-log');
+const { verifyWaylandEnvironment, verifyWaylandSurface } = require('./wayland-evidence');
 
 function bounded(promise, ms, label) {
   let timer;
@@ -26,13 +27,16 @@ async function main() {
   const mode = process.argv[2] || 'unpacked';
   assert.ok(['unpacked', 'appimage', 'extracted'].includes(mode), 'Usage: smoke-linux.js [unpacked|appimage|extracted]');
   assert.equal(process.platform, 'linux');
-  await validateArtifact();
+  const checksum = await validateArtifact();
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'soapy-linux-smoke-'));
   const profile = path.join(temporary, 'profile');
   const reportDir = path.join(path.resolve(root, process.env.SOAPY_LINUX_REPORT_DIR || 'out/linux-validation'), mode);
   await fs.mkdir(profile, { mode: 0o700 });
   await fs.mkdir(reportDir, { recursive: true });
-  const report = { version, mode, platform: `${os.platform()} ${os.release()} ${os.arch()}`, passed: [], errors: [] };
+  const report = { version, mode, sha256: checksum.split(/\s/)[0],
+    platform: `${os.platform()} ${os.release()} ${os.arch()}`, passed: [], errors: [],
+    filePickers: 'simulated selections; native desktop dialogs require manual validation' };
+  if (process.env.SOAPY_TEST_OZONE_PLATFORM === 'wayland') report.wayland = verifyWaylandEnvironment();
   let app;
   let page;
   let child;
@@ -92,6 +96,12 @@ async function main() {
     assert.equal(metadata.profile, profile, 'Smoke test must use an isolated profile');
     assert.equal(metadata.sandbox, true);
     assert.equal(metadata.noSandbox, false, 'Release launcher must preserve the sandbox');
+    report.sandbox = { enabled: metadata.sandbox, noSandbox: metadata.noSandbox };
+    if (report.wayland) {
+      const display = await page.evaluate(() => ({ scale: devicePixelRatio, width: innerWidth, height: innerHeight }));
+      assert.equal(display.scale, report.wayland.scale, 'Observed scale must match compositor output');
+      report.wayland.observedScale = display.scale;
+    }
   }
 
   async function saveProject() {
@@ -126,6 +136,32 @@ async function main() {
       }
       await launch();
       report.passed.push('packaged startup, isolated profile, version and sandbox');
+      if (report.wayland) {
+        const maximizedWidth = await page.evaluate(() => innerWidth);
+        await page.click('#winMaximize');
+        // Wayland configure/ack is asynchronous. Resize only after the restore
+        // has actually reached the renderer, as separate user actions would.
+        await page.waitForFunction(previous => innerWidth < previous, maximizedWidth);
+        await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1100, 780));
+        await page.waitForFunction(() => innerWidth >= 1000 && innerWidth <= 1200);
+        const width = await page.evaluate(() => innerWidth);
+        await page.click('#winMaximize');
+        await page.waitForFunction(previous => innerWidth > previous, width);
+        await page.click('#winMaximize');
+        await page.waitForFunction(previous => innerWidth === previous, width);
+        await page.click('#menu-file');
+        const menu = page.locator('#dropdown-file');
+        await menu.waitFor({ state: 'visible' });
+        const bounds = await menu.boundingBox();
+        const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+        assert.ok(bounds && bounds.x >= 0 && bounds.y >= 0 &&
+          bounds.x + bounds.width <= viewport.width && bounds.y + bounds.height <= viewport.height,
+        'Open File menu must fit inside the restored window');
+        await page.keyboard.press('Escape');
+        await page.click('#winMaximize');
+        await page.waitForFunction(previous => innerWidth > previous, width);
+        report.passed.push('native Wayland resize, maximize/restore and menu interaction');
+      }
       if (process.env.SOAPY_TEST_OZONE_PLATFORM === 'x11') {
         const windowId = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getNativeWindowHandle().readUInt32LE(0));
         const properties = execFileSync('xprop', ['-id', String(windowId), '-len', '5000000', '-f', '_NET_WM_ICON', '32c', 'WM_CLASS', '_NET_WM_ICON'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 10000 });
@@ -323,6 +359,52 @@ async function main() {
         if (format === 'mp4') assert.equal(bytes.subarray(4, 8).toString(), 'ftyp');
         report.passed.push(`${format} encoding and native file write`);
       }
+      // Verify both destination writers in the packaged executable. A disk-full
+      // error after a short write must not damage a previously completed export.
+      for (const format of ['png', 'mp4']) {
+        const destination = path.join(temporary, `export.${format}`);
+        const originalBytes = await fs.readFile(destination);
+        await app.evaluate(({ dialog }, destination) => {
+          const fileSystem = process.getBuiltinModule('fs');
+          global.smokeOriginalOpen = fileSystem.promises.open;
+          dialog.showSaveDialog = async () => ({ canceled: false, filePath: destination });
+          fileSystem.promises.open = async (...args) => {
+            const handle = await global.smokeOriginalOpen(...args);
+            if (String(args[0]).endsWith('/output.tmp')) {
+              const write = handle.write.bind(handle);
+              let writes = 0;
+              handle.write = async (buffer, offset, length, position) => {
+                if (writes++) throw Object.assign(new Error('Injected packaged export disk full'), { code: 'ENOSPC' });
+                return write(buffer, offset, Math.min(2, length), position);
+              };
+            }
+            return handle;
+          };
+        }, destination);
+        try {
+          const result = await page.evaluate(async format => {
+            const api = window.electronApi;
+            const target = await api.showExportSaveDialog({ mime: format === 'png' ? 'image/png' : 'video/mp4',
+              extensions: [format], suggestedName: `replacement.${format}` });
+            const bytes = new TextEncoder().encode('partial replacement').buffer;
+            if (format === 'png') return api.writeExportFile(target.targetId, bytes);
+            const stream = await api.beginExportStream(target.targetId);
+            if (!stream.ok) throw new Error(stream.error);
+            const written = await api.writeExportStreamChunk(stream.sessionId, 0, bytes);
+            if (!written.ok) throw new Error(written.error);
+            return api.finishExportStream(stream.sessionId);
+          }, format);
+          assert.equal(result.ok, false);
+          assert.match(result.error, /Injected packaged export disk full/);
+          assert.deepEqual(await fs.readFile(destination), originalBytes);
+        } finally {
+          await app.evaluate(() => {
+            process.getBuiltinModule('fs').promises.open = global.smokeOriginalOpen;
+            delete global.smokeOriginalOpen;
+          });
+        }
+      }
+      report.passed.push('failed packaged image/MP4 replacement preserves completed export bytes');
       await page.screenshot({ path: path.join(reportDir, 'editor.png') });
       assert.deepEqual(report.errors, []);
       await bounded(app.close(), 15000, 'clean shutdown');
@@ -332,6 +414,10 @@ async function main() {
       report.externalRequests = (await Promise.all(networkLogs.map(externalRequestsInNetLog))).flat();
       assert.deepEqual(report.externalRequests, [], 'Offline editing flows must make no external web requests');
       report.passed.push('no external web requests observed during startup, editing, recovery, save/reopen and export');
+      if (report.wayland) {
+        verifyWaylandSurface(log);
+        report.wayland.surfaceCommitObserved = true;
+      }
       report.ok = true;
     })(), 180000, 'Linux smoke test');
   } catch (error) {
