@@ -1,5 +1,4 @@
 Soapy Panels — Third-Party Notices
-Generated: 2026-12-26
 
 This application bundles third-party software. The following notices are provided for compliance.
 

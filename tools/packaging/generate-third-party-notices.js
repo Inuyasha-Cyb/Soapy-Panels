@@ -58,12 +58,10 @@ function assertCompleteLicenseEntry(entry) {
 }
 
 function generateNoticesText({ packages, extraEntries }) {
-  const now = new Date();
-  const dateStr = now.toISOString().slice(0, 10);
-
+  // Build and compatibility jobs must produce the same notices, even on
+  // different days. Dependency versions already identify the bundled content.
   const lines = [];
   lines.push("Soapy Panels — Third-Party Notices");
-  lines.push(`Generated: ${dateStr}`);
   lines.push("");
   lines.push(
     "This application bundles third-party software. The following notices are provided for compliance.",

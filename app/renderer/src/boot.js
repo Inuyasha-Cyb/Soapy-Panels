@@ -109456,7 +109456,11 @@ window.SoapyPanels = window.SoapyPanels || {};
         window.SoapyPanels = window.SoapyPanels || {};
         window.SoapyPanels.debug = window.SoapyPanels.debug || {};
         window.SoapyPanels.debug.alignment = { inspect: alignmentController.inspect };
-        window.SoapyPanels.debug.projectIO = { open: openProject, isBusy: function () { return documentOperations.isBusy(); } };
+        window.SoapyPanels.debug.projectIO = { open: openProject, isBusy: function () {
+          // New clears the canvas before recovery replacement finishes. Tests
+          // must wait for the whole transition before selecting another file.
+          return !!historyRestoreTask || documentOperations.isBusy() || projectLifecycle.isTransitioning() || !!(pageStore && pageStore.isBusy());
+        } };
         window.SoapyPanels.debug.undo = {
           captureState: captureUndoDebugState,
           logState: function (label) {

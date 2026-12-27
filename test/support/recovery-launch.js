@@ -22,6 +22,9 @@ recovery.createRecoveryStore = (root, options) => {
     const original = store[method];
     store[method] = (...args) => {
       global.recoveryTest[counter]++;
+      if (method === 'start' && global.recoveryTest.startGate) {
+        return global.recoveryTest.startGate.then(() => original(...args));
+      }
       return original(...args);
     };
   }
