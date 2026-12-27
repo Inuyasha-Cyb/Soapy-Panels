@@ -267,7 +267,7 @@ async function main() {
       await page.click('#menu-file');
       await page.click('#mi-new');
       await page.click('[data-project-safety-continue]');
-      await page.waitForFunction(() => !window.SoapyPanels.debug.video.takeProjectSnapshot().bg.paintMask.strokes.length && !window.SoapyPanels.debug.video.getProjectSafetyState().hasUnsavedChanges);
+      await page.waitForFunction(() => !window.SoapyPanels.debug.video.takeProjectSnapshot().bg.paintMask.strokes.length && !window.SoapyPanels.debug.video.getProjectSafetyState().hasUnsavedChanges && !window.SoapyPanels.debug.projectIO.isBusy());
       const blankExport = await page.evaluate(() => window.SoapyPanels.debug.video.exportImageDataUrl('png'));
       const blankPng = PNG.sync.read(Buffer.from((typeof blankExport === 'string' ? blankExport : blankExport.dataUrl).split(',')[1], 'base64'));
       for (let i = 3; i < blankPng.data.length; i += 4) assert.equal(blankPng.data[i], 0, 'New Project must not export old paint');
@@ -314,7 +314,7 @@ async function main() {
       await saveProject();
       await page.click('#menu-file');
       await page.click('#mi-new');
-      await page.waitForFunction(() => window.SoapyPanels.debug.video.takeProjectSnapshot().bubbles.length === 0);
+      await page.waitForFunction(() => window.SoapyPanels.debug.video.takeProjectSnapshot().bubbles.length === 0 && !window.SoapyPanels.debug.projectIO.isBusy());
       await page.evaluate(() => { window.showOpenFilePicker = undefined; });
       const chooser = page.waitForEvent('filechooser');
       // File inputs require a live user gesture; evaluate(input.click()) can
