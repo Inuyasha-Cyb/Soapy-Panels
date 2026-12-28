@@ -21,9 +21,9 @@ these assets appear on that release page.
 From the folder containing both files:
 
 ```bash
-sha256sum -c Soapy.Panels-1.2.1-rc.10-x64.AppImage.sha256
-chmod +x Soapy.Panels-1.2.1-rc.10-x64.AppImage
-./Soapy.Panels-1.2.1-rc.10-x64.AppImage
+sha256sum -c Soapy.Panels-1.2.1-rc.11-x64.AppImage.sha256
+chmod +x Soapy.Panels-1.2.1-rc.11-x64.AppImage
+./Soapy.Panels-1.2.1-rc.11-x64.AppImage
 ```
 
 The checksum command must print `OK`. A checksum detects a damaged or mismatched
@@ -56,7 +56,7 @@ If FUSE is unavailable, extract into a new directory containing no previous
 `squashfs-root`, then launch the extracted application:
 
 ```bash
-./Soapy.Panels-1.2.1-rc.10-x64.AppImage --appimage-extract
+./Soapy.Panels-1.2.1-rc.11-x64.AppImage --appimage-extract
 ./squashfs-root/AppRun
 ```
 
@@ -110,8 +110,8 @@ only the separate packaged smoke commands test sandbox-preserving launch.
 `npm run dist:linux` does not publish. It produces exactly these current-version
 assets, even if older versions are present in the output directory:
 
-- `dist/linux/Soapy.Panels-1.2.1-rc.10-x64.AppImage`
-- `dist/linux/Soapy.Panels-1.2.1-rc.10-x64.AppImage.sha256`
+- `dist/linux/Soapy.Panels-1.2.1-rc.11-x64.AppImage`
+- `dist/linux/Soapy.Panels-1.2.1-rc.11-x64.AppImage.sha256`
 
 `npm run checksum:linux` regenerates the checksum after an intentional rebuild;
 `npm run check:artifact:linux` verifies it without rewriting it. Verification
@@ -125,7 +125,13 @@ runs validate and upload workflow artifacts only. Matching version tags publish
 only after all build and compatibility jobs pass. Tests and their fixtures must
 be included with the source changes; generated output remains ignored.
 
-## Manual acceptance before publishing
+## Manual desktop qualification
+
+Automated checks must pass for every release. Test prereleases may be published
+with the untested or failed manual cases listed. Stable releases stay in draft
+until the complete [GNOME/KDE desktop checklist](docs/testing/linux-desktop-checklist.md)
+passes for the exact candidate. The list below is a practical overview; that
+checklist and its matching candidate record define the stable publication gate.
 
 Use disposable desktop VMs or dedicated test accounts, including a fresh host
 without Node.js, npm or Electron. Do not uninstall development tools from your
@@ -146,6 +152,6 @@ working machine. Record the AppImage checksum and the result of each item:
 - Replace an older AppImage with the candidate and confirm projects and profile
   preferences remain available.
 
-Missing evidence, sandbox failures or unsupported media output are outstanding
-release gates. Keep the release-note draft and validation record in
+Missing or failed required manual evidence blocks stable publication. Failed
+automated checks block all publication. Keep the release-note draft and validation record in
 `docs/releases/` up to date before publication.
