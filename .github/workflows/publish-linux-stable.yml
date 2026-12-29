@@ -1,4 +1,4 @@
-name: Publish desktop-validated Linux stable release
+name: Publish validated Linux regular release
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Validate desktop evidence and publish unchanged candidate bytes
+      - name: Verify automated checks and desktop status, then publish unchanged candidate bytes
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}

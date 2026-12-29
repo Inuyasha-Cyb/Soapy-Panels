@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CASES, REQUIRED_JOBS, validTag, createRecord, validateRecord, validateRun, desktopNotes } = require('../../tools/packaging/desktop-validation');
+const { CASES, REQUIRED_JOBS, validTag, createRecord, validateRecord, validatePublicationRecord, validateRun, desktopNotes } = require('../../tools/packaging/desktop-validation');
 const identity = { tag: 'v1.2.1', sourceCommit: 'a'.repeat(40), sha256: 'b'.repeat(64), runId: 123 };
 function passedRecord() {
   const record = createRecord(identity);
@@ -13,7 +13,7 @@ function passedRecord() {
   }
   return record;
 }
-test('new records list every untested case and cannot qualify a stable release', () => {
+test('new records list every untested case and cannot qualify as fully desktop-tested', () => {
   const record = createRecord(identity);
   validateRecord(record, identity, { requirePassed: false });
   assert.throws(() => validateRecord(record, identity), /has not passed/);
@@ -59,4 +59,19 @@ test('release tag validation rejects paths and non-stable tags for stable public
   for (const tag of ['../v1.2.1', 'v1.2.1;echo hi', '--help', 'v1.2.1-rc.10'])
     assert.throws(() => validTag(tag, true));
   assert.equal(validTag('v1.2.1-rc.10'), 'v1.2.1-rc.10');
+});
+
+test('regular publication allows untested cases but cannot hide known failures', () => {
+  const candidate = createRecord(identity);
+  validatePublicationRecord(candidate, identity);
+  candidate.desktops.gnome.cases.clipboard = { status: 'failed', notes: 'Missing text', evidence: ['failure.png'] };
+  assert.throws(() => validatePublicationRecord(candidate, identity), /known failure/);
+  const report = createRecord(identity);
+  assert.throws(() => validatePublicationRecord(report, identity, candidate), /passing retest/);
+  report.desktops.gnome.cases.clipboard.status = 'passed';
+  assert.throws(() => validatePublicationRecord(report, identity, candidate), /retest notes/);
+  report.desktops.gnome.cases.clipboard.notes = 'Verified paste on the same candidate';
+  assert.throws(() => validatePublicationRecord(report, identity, candidate), /retest evidence/);
+  report.desktops.gnome.cases.clipboard.evidence = ['retest.png'];
+  validatePublicationRecord(report, identity, candidate);
 });

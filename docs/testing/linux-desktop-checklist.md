@@ -1,9 +1,11 @@
 # Linux desktop qualification
 
-Automated native Wayland checks are required for every release. Stable releases
-also require the manual checks below on **Ubuntu 24.04 GNOME** and **Kubuntu 24.04
-KDE Plasma**, using Wayland sessions. Other desktops, including Zorin GNOME, can
-provide supplementary evidence but do not replace either required environment.
+Automated native Wayland checks are required for every release. Regular releases
+may ship with untested manual cases clearly disclosed. Known failed manual cases
+block regular publication until a passing retest is documented for the same
+candidate. Full desktop qualification remains a separate milestone covering
+**Ubuntu 24.04 GNOME** and **Kubuntu 24.04 KDE Plasma**, using Wayland sessions.
+Other desktops, including Zorin GNOME, provide supplementary evidence.
 
 ## Automated Wayland checks
 
@@ -75,24 +77,19 @@ record the actual hardware details and evidence in the same desktop entry.
 
 ## Publication and record storage
 
-- Version tags run the existing checks plus the two required Wayland jobs.
-- Test prereleases may publish after automated success. Their notes explicitly list
-  failed and untested manual cases; the attached record initially marks all cases
-  `not-tested` unless matching evidence is already supplied.
-- Stable tags create **draft releases** with candidate bytes and a record template.
-- Complete the template and commit it on the default branch as
-  `docs/testing/desktop-results/vX.Y.Z.json`. Keep its tag, source commit, SHA-256
-  and CI run ID unchanged. A changed binary needs a new candidate and new evidence.
-- Dispatch **Publish desktop-validated Linux stable release** from the default
-  branch with that stable tag. The workflow downloads the existing draft assets,
-  verifies their checksum and source tag, checks the original tag-run jobs, and
-  requires every GNOME/KDE case to pass. It updates the attached record and release
-  notes and publishes the same AppImage bytes; it never rebuilds or replaces them.
+- Version tags run the build, UI, Ubuntu compatibility and native Wayland checks.
+- Test prereleases may publish after automated success, listing failed and untested manual cases.
+- Regular version tags create draft releases containing the tested AppImage, checksum and desktop record. New records start with every manual case `not-tested`.
+- A committed record at `docs/testing/desktop-results/vX.Y.Z.json` is optional. When present, it must match the candidate tag, source commit, SHA-256 and CI run ID and takes precedence over the attached record. Invalid or mismatched records block publication rather than falling back silently.
+- Dispatch **Publish validated Linux regular release** from the default branch with the regular tag. It verifies the completed successful tag run and candidate assets. Without a committed report, it uses the attached candidate record.
+- Untested cases are disclosed and do not block publication. Failed cases block regular publication. A failure in the candidate record cannot be downgraded to untested; clearing it requires a passing retest with notes and evidence.
+- Successful publication makes the same AppImage bytes public and marks the release Latest. It does not rebuild or replace the AppImage.
 
-The record is a maintainer's documented attestation, not an automatic proof that
-physical testing happened. Missing, failed, simulated, stale or mismatched evidence
-blocks stable publication. Existing published releases are not retroactively certified.
+Missing candidate records, malformed evidence, mismatched identity, changed assets,
+and failed or missing automated jobs block publication. Manual statuses are a
+maintainer's documented attestation, not proof that physical testing occurred.
+A regular release does not imply that every manual desktop case passed.
 
-If a desktop defect is found, retain the failed result and fix it with a regression
-test where practical. Test prereleases can disclose it; stable publication remains
-blocked until the required case passes for the replacement candidate.
+Continue using the checklist after publication. Record failures with reproduction
+steps and evidence, and fix them with regression coverage where practical. A
+replacement binary needs its own identity and evidence; do not reuse old passes.

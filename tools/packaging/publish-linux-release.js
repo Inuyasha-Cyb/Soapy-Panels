@@ -5,7 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
 const { checksumLine } = require('./linux-artifact');
-const { validTag, createRecord, validateRecord, validateRun, desktopNotes } = require('./desktop-validation');
+const { validTag, createRecord, validateRecord, validatePublicationRecord, validateRun, desktopNotes } = require('./desktop-validation');
 const repository = 'Inuyasha-Cyb/Soapy-Panels';
 const root = path.resolve(__dirname, '../..');
 
@@ -13,7 +13,11 @@ function gh(...args) { return execFileSync('gh', args, { encoding: 'utf8', cwd: 
 function api(endpoint) { return JSON.parse(gh('api', `repos/${repository}/${endpoint}`)); }
 function git(...args) { return execFileSync('git', args, { encoding: 'utf8', cwd: root }).trim(); }
 async function recordFromSource(tag) {
-  try { return JSON.parse(await fs.readFile(path.join(root, 'docs/testing/desktop-results', `${tag}.json`), 'utf8')); }
+  try {
+    const record = JSON.parse(await fs.readFile(path.join(root, 'docs/testing/desktop-results', `${tag}.json`), 'utf8'));
+    assert.ok(record && typeof record === 'object' && !Array.isArray(record), 'Invalid committed desktop record');
+    return record;
+  }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 async function writeNotes(directory, record, prefix = '') {
@@ -39,7 +43,7 @@ async function candidate(directory) {
   await fs.writeFile(recordPath, JSON.stringify(record, null, 2) + '\n');
   const notes = await writeNotes(directory, record, tag.includes('-')
     ? 'Linux x64 test prerelease. Manual desktop cases may remain untested; see their status below.'
-    : 'Stable candidate awaiting manual GNOME/KDE validation. This release remains a draft.');
+    : 'Regular release candidate awaiting final automated-run and artifact verification. Manual cases may remain untested and are disclosed below.');
   // --verify-tag and gh release create refuse missing tags/existing releases.
   gh('release', 'create', tag, artifact, `${artifact}.sha256`, recordPath, '--repo', repository,
     '--verify-tag', '--title', `Soapy Panels ${tag}`, '--notes-file', notes,
@@ -47,8 +51,7 @@ async function candidate(directory) {
 }
 async function publishStable(directory) {
   const tag = validTag(process.env.RELEASE_TAG, true);
-  const record = await recordFromSource(tag);
-  assert.ok(record, 'A committed desktop-validation record is required');
+  const sourceRecord = await recordFromSource(tag);
   const release = api(`releases/tags/${tag}`);
   assert.equal(release.tag_name, tag);
   assert.equal(release.draft, true, 'Only an existing stable draft can be published');
@@ -57,6 +60,7 @@ async function publishStable(directory) {
   const asset = release.assets.find(item => item.name === name);
   assert.ok(asset, 'Candidate AppImage is missing');
   assert.ok(release.assets.find(item => item.name === `${name}.sha256`));
+  assert.ok(release.assets.find(item => item.name === 'desktop-validation.json'), 'Candidate desktop record is missing');
   gh('release', 'download', tag, '--repo', repository, '--dir', directory,
     '--pattern', name, '--pattern', `${name}.sha256`, '--pattern', 'desktop-validation.json');
   const checksum = await checksumLine(path.join(directory, name));
@@ -67,7 +71,8 @@ async function publishStable(directory) {
   const sourceCommit = git('rev-parse', `${tag}^{commit}`);
   const expected = { tag, sourceCommit, sha256, runId: candidateRecord.runId };
   validateRecord(candidateRecord, expected, { requirePassed: false });
-  validateRecord(record, expected);
+  const record = sourceRecord || candidateRecord;
+  validatePublicationRecord(record, expected, candidateRecord);
   const run = api(`actions/runs/${record.runId}`);
   const jobResponse = api(`actions/runs/${record.runId}/jobs?per_page=100`);
   assert.equal(jobResponse.total_count, jobResponse.jobs.length, 'Incomplete release job list');
@@ -75,15 +80,15 @@ async function publishStable(directory) {
   // Check again immediately before publication; never rebuild or upload AppImage bytes.
   const current = api(`releases/${release.id}`);
   assert.equal(current.draft, true);
-  assert.deepEqual(current.assets.filter(item => item.name === name || item.name === `${name}.sha256`)
+  assert.deepEqual(current.assets.filter(item => [name, `${name}.sha256`, 'desktop-validation.json'].includes(item.name))
     .map(item => [item.id, item.size, item.digest]),
-  release.assets.filter(item => item.name === name || item.name === `${name}.sha256`)
+  release.assets.filter(item => [name, `${name}.sha256`, 'desktop-validation.json'].includes(item.name))
     .map(item => [item.id, item.size, item.digest]), 'Candidate assets changed during validation');
   const recordPath = path.join(directory, 'desktop-validation.json');
   await fs.writeFile(recordPath, JSON.stringify(record, null, 2) + '\n');
-  const notes = await writeNotes(directory, record, 'Linux x64 release. Automated and required GNOME/KDE desktop checks passed for these exact AppImage bytes.');
+  const notes = await writeNotes(directory, record, 'Linux x64 release. Automated release checks passed for these exact AppImage bytes. No failed manual cases are recorded; untested desktop cases are disclosed below.');
   gh('release', 'upload', tag, recordPath, '--repo', repository, '--clobber');
-  gh('release', 'edit', tag, '--repo', repository, '--notes-file', notes, '--draft=false');
+  gh('release', 'edit', tag, '--repo', repository, '--notes-file', notes, '--draft=false', '--latest');
 }
 async function main() {
   assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Use the guarded GitHub Actions publication workflows');

@@ -14,18 +14,18 @@ Only the donation website needs internet; editing never does. See [the offline d
 
 Installing development dependencies and downloading a release require a network
 unless their files are already available locally. Running the installed editor
-does not. Test builds are published as prereleases at
+does not. Regular releases and test prereleases are available at
 [GitHub Releases](https://github.com/Inuyasha-Cyb/Soapy-Panels/releases).
 Back up projects before trying a prerelease. See the
 [release changes and validation gates](docs/testing/linux-public-validation.md).
 
 ## Download and run on Linux
 
-[Download the Linux AppImage](https://github.com/Inuyasha-Cyb/Soapy-Panels/releases/tag/v1.2.1-rc.11)
-for Intel/AMD 64-bit desktops. This is a public test prerelease; the release page
-lists the desktop checks still awaiting hands-on validation.
+[Download the Linux AppImage](https://github.com/Inuyasha-Cyb/Soapy-Panels/releases/tag/v1.2.1)
+for Intel/AMD 64-bit desktops. This is the regular release. Automated checks passed; the release page
+lists desktop checks still awaiting hands-on validation.
 
-1. Under **Assets**, download `Soapy.Panels-1.2.1-rc.11-x64.AppImage` and its
+1. Under **Assets**, download `Soapy.Panels-1.2.1-x64.AppImage` and its
    matching `.sha256` checksum. The **Source code** archives are for developers.
 2. In your file manager, right-click the AppImage, open **Properties → Permissions**,
    and enable **Allow executing file as program** (the wording varies by desktop).

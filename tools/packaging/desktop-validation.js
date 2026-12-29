@@ -76,6 +76,23 @@ function validateRecord(record, expected, { requirePassed = true } = {}) {
   return record;
 }
 
+function validatePublicationRecord(record, expected, candidateRecord = record) {
+  validateRecord(record, expected, { requirePassed: false });
+  validateRecord(candidateRecord, expected, { requirePassed: false });
+  for (const id of Object.keys(DESKTOPS)) {
+    for (const name of CASES) {
+      const result = record.desktops[id].cases[name];
+      assert.notEqual(result.status, 'failed', `${id}/${name}: known failure blocks regular publication`);
+      if (candidateRecord.desktops[id].cases[name].status === 'failed') {
+        assert.equal(result.status, 'passed', `${id}/${name}: a known failure requires a passing retest`);
+        nonempty(result.notes, `${id}/${name} retest notes`);
+        assert.ok(result.evidence.some(item => item.trim()), `${id}/${name} retest evidence is required`);
+      }
+    }
+  }
+  return record;
+}
+
 function validateRun(run, jobs, record) {
   assert.equal(run.id, record.runId);
   assert.equal(run.status, 'completed');
@@ -104,4 +121,4 @@ function desktopNotes(record) {
   return lines.join('\n') + '\n';
 }
 
-module.exports = { DESKTOPS, CASES, REQUIRED_JOBS, validTag, createRecord, validateRecord, validateRun, desktopNotes };
+module.exports = { DESKTOPS, CASES, REQUIRED_JOBS, validTag, createRecord, validateRecord, validatePublicationRecord, validateRun, desktopNotes };
